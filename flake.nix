@@ -10,6 +10,16 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        isLinux = pkgs.stdenv.hostPlatform.isLinux;
+
+        # ffmpeg with hardware encoding support on all platforms.
+        ffmpegFull = pkgs.ffmpeg.override ({
+          withVpl = false;
+        } // pkgs.lib.optionalAttrs isLinux {
+          withVaapi = true;    # Intel/AMD VAAPI
+          withVdpau = true;    # NVIDIA VDPAU
+          withNvenc = true;    # NVIDIA NVENC (via nv-codec-headers)
+        });
       in
       {
         packages.default = (pkgs.buildGoModule.override { go = pkgs.go_1_26; }) {
@@ -22,7 +32,8 @@
 
           postInstall = ''
             wrapProgram $out/bin/tstream \
-              --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.ffmpeg ]}
+              --prefix PATH : ${pkgs.lib.makeBinPath [ ffmpegFull ]} \
+              ${pkgs.lib.optionalString isLinux ''--prefix LD_LIBRARY_PATH : "${pkgs.addDriverRunpath.driverLink}/lib"''}
           '';
 
           meta = with pkgs.lib; {
@@ -36,8 +47,9 @@
             go_1_26
             gopls
             gotools
-            ffmpeg
-          ];
+          ] ++ [ ffmpegFull ];
+        } // pkgs.lib.optionalAttrs isLinux {
+          LD_LIBRARY_PATH = "${pkgs.addDriverRunpath.driverLink}/lib";
         };
       }
     );

@@ -25,7 +25,12 @@
     var toastContainer = document.getElementById('toast-container');
 
     // ==================== State ====================
-    var mediaStream = null;
+    var mediaStream = null;      // original capture (used for preview)
+    var broadcastStream = null;  // stream sent to WebRTC (may be canvas-processed)
+    var canvasEl = null;
+    var canvasCtx = null;
+    var canvasVideo = null;
+    var canvasRAF = null;
     var peerConnection = null;
     var whipResourceURL = null;
     var chatWs = null;
@@ -202,6 +207,92 @@
     // Start initial preview
     startPreview();
 
+    // ==================== Canvas H264 Re-encode ====================
+    // Chrome can't H264-encode direct screen capture DMA buffers, but can
+    // encode canvas content. Drawing screen frames to a hidden canvas and
+    // capturing that stream lets WebRTC use its H264 encoder.
+    //
+    // Uses setInterval instead of requestAnimationFrame so that drawing
+    // continues even when the broadcaster tab is in the background.
+    var canvasInterval = null;
+
+    function createCanvasStream(srcStream) {
+        return new Promise(function (resolve) {
+            var srcTrack = srcStream.getVideoTracks()[0];
+            var settings = srcTrack.getSettings();
+            var w = settings.width || 1920;
+            var h = settings.height || 1080;
+            var fps = settings.frameRate || 30;
+
+            canvasEl = document.createElement('canvas');
+            canvasEl.width = w;
+            canvasEl.height = h;
+            canvasCtx = canvasEl.getContext('2d');
+
+            canvasVideo = document.createElement('video');
+            canvasVideo.srcObject = new MediaStream([srcTrack]);
+            canvasVideo.muted = true;
+            canvasVideo.playsInline = true;
+
+            function startDrawLoop() {
+                // Start capturing BEFORE drawing so the first frame is captured.
+                var canvasStream = canvasEl.captureStream(fps);
+
+                canvasInterval = setInterval(function () {
+                    if (srcTrack.readyState === 'ended') {
+                        clearInterval(canvasInterval);
+                        canvasInterval = null;
+                        return;
+                    }
+                    canvasCtx.drawImage(canvasVideo, 0, 0, w, h);
+                }, Math.round(1000 / fps));
+
+                // Draw one frame immediately.
+                canvasCtx.drawImage(canvasVideo, 0, 0, w, h);
+
+                // Carry over audio tracks from the original stream.
+                srcStream.getAudioTracks().forEach(function (t) {
+                    canvasStream.addTrack(t);
+                });
+
+                console.log('tstream: canvas stream ready (' + w + 'x' + h + ' @ ' + fps + 'fps)');
+                resolve(canvasStream);
+            }
+
+            // Wait until the video has actual frame data before drawing.
+            canvasVideo.addEventListener('playing', function () {
+                startDrawLoop();
+            }, { once: true });
+
+            canvasVideo.play().catch(function (err) {
+                console.error('canvas video play failed:', err);
+                // Fall back to raw stream if canvas approach fails.
+                resolve(srcStream);
+            });
+        });
+    }
+
+    function destroyCanvasStream() {
+        if (canvasInterval) {
+            clearInterval(canvasInterval);
+            canvasInterval = null;
+        }
+        if (canvasRAF) {
+            cancelAnimationFrame(canvasRAF);
+            canvasRAF = null;
+        }
+        if (canvasVideo) {
+            canvasVideo.pause();
+            canvasVideo.srcObject = null;
+            canvasVideo = null;
+        }
+        canvasEl = null;
+        canvasCtx = null;
+        if (broadcastStream && broadcastStream !== mediaStream) {
+            broadcastStream = null;
+        }
+    }
+
     // ==================== WebRTC (WHIP) Streaming ====================
     function waitForICEGathering(pc) {
         return new Promise(function (resolve) {
@@ -228,11 +319,33 @@
         setStatus('Connecting...', false);
         startBtn.disabled = true;
 
+        broadcastStream = mediaStream;
+        startWHIP();
+    });
+
+    function startWHIP() {
         var pc = new RTCPeerConnection({});
 
-        // Add all tracks from the media stream.
-        mediaStream.getTracks().forEach(function (track) {
-            pc.addTrack(track, mediaStream);
+        // Add all tracks from the broadcast stream.
+        broadcastStream.getTracks().forEach(function (track) {
+            var sender = pc.addTrack(track, broadcastStream);
+
+            // For camera: prefer H264 (phones natively support it, good for iOS viewers).
+            // For screen: let Chrome pick its best codec (VP8 — H264 encoding may
+            // not be available on Linux).
+            if (track.kind === 'video' && sourceMode === 'camera') {
+                var transceiver = pc.getTransceivers().find(function (t) {
+                    return t.sender === sender;
+                });
+                if (transceiver && transceiver.setCodecPreferences) {
+                    var allCodecs = RTCRtpSender.getCapabilities('video').codecs;
+                    var h264 = allCodecs.filter(function (c) { return c.mimeType === 'video/H264'; });
+                    var others = allCodecs.filter(function (c) { return c.mimeType !== 'video/H264'; });
+                    if (h264.length > 0) {
+                        transceiver.setCodecPreferences(h264.concat(others));
+                    }
+                }
+            }
         });
 
         pc.onconnectionstatechange = function () {
@@ -267,6 +380,15 @@
             peerConnection = pc;
             isStreaming = true;
             setStatus('LIVE', true);
+
+            // Log negotiated codecs for debugging.
+            pc.getTransceivers().forEach(function (t) {
+                if (t.sender && t.sender.track) {
+                    var params = t.sender.getParameters();
+                    var codecInfo = params.codecs && params.codecs.length > 0 ? params.codecs[0].mimeType : 'unknown';
+                    console.log('tstream: sending ' + t.sender.track.kind + ' as ' + codecInfo);
+                }
+            });
             startBtn.disabled = true;
             stopBtn.disabled = false;
             sourceCameraBtn.disabled = true;
@@ -289,7 +411,7 @@
             startBtn.disabled = false;
             pc.close();
         });
-    });
+    }
 
     stopBtn.addEventListener('click', function () {
         stopStreaming();
@@ -297,6 +419,8 @@
 
     function stopStreaming() {
         isStreaming = false;
+
+        destroyCanvasStream();
 
         if (peerConnection) {
             peerConnection.close();

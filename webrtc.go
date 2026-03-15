@@ -1,13 +1,19 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
+	"net"
+	"os"
+	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/intervalpli"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -21,8 +27,9 @@ type WebRTCEngine struct {
 	title       string
 	viewerCount atomic.Int32
 
-	publisherPC *webrtc.PeerConnection
-	resourceSeq int
+	publisherPC     *webrtc.PeerConnection
+	resourceSeq     int
+	transcodeCancel context.CancelFunc
 
 	// Local tracks that viewers subscribe to.
 	videoTrack *webrtc.TrackLocalStaticRTP
@@ -168,42 +175,75 @@ func (e *WebRTCEngine) HandleWHIP(offerSDP string, user *UserInfo) (answerSDP st
 	}
 
 	pc.OnTrack(func(remoteTrack *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		log.Printf("webrtc: publisher track: %s (%s)", remoteTrack.Codec().MimeType, remoteTrack.Kind())
+		codec := remoteTrack.Codec()
+		log.Printf("webrtc: publisher track: %s (%s)", codec.MimeType, remoteTrack.Kind())
 
-		localTrack, err := webrtc.NewTrackLocalStaticRTP(
-			remoteTrack.Codec().RTPCodecCapability,
-			remoteTrack.Kind().String(),
-			"tstream",
-		)
-		if err != nil {
-			log.Printf("webrtc: failed to create local track: %v", err)
+		if remoteTrack.Kind() == webrtc.RTPCodecTypeAudio {
+			// Audio: always pass through directly.
+			localTrack, err := webrtc.NewTrackLocalStaticRTP(
+				codec.RTPCodecCapability,
+				"audio",
+				"tstream",
+			)
+			if err != nil {
+				log.Printf("webrtc: failed to create audio track: %v", err)
+				return
+			}
+			e.mu.Lock()
+			e.audioTrack = localTrack
+			e.live = true
+			e.streamer = user
+			e.mu.Unlock()
+
+			buf := make([]byte, 1500)
+			for {
+				n, _, err := remoteTrack.Read(buf)
+				if err != nil {
+					log.Printf("webrtc: audio track read ended: %v", err)
+					return
+				}
+				if _, err := localTrack.Write(buf[:n]); err != nil {
+					return
+				}
+			}
 			return
 		}
 
-		e.mu.Lock()
-		switch remoteTrack.Kind() {
-		case webrtc.RTPCodecTypeVideo:
-			e.videoTrack = localTrack
-		case webrtc.RTPCodecTypeAudio:
-			e.audioTrack = localTrack
-		}
-		e.live = true
-		e.streamer = user
-		e.mu.Unlock()
-
-		// RTP forwarding loop: read from remote, write to local (fans out to all viewers).
-		buf := make([]byte, 1500)
-		for {
-			n, _, err := remoteTrack.Read(buf)
+		// Video track: if already H264, pass through; otherwise transcode.
+		if strings.EqualFold(codec.MimeType, webrtc.MimeTypeH264) {
+			localTrack, err := webrtc.NewTrackLocalStaticRTP(
+				codec.RTPCodecCapability,
+				"video",
+				"tstream",
+			)
 			if err != nil {
-				log.Printf("webrtc: publisher track read ended: %v", err)
+				log.Printf("webrtc: failed to create video track: %v", err)
 				return
 			}
-			if _, err := localTrack.Write(buf[:n]); err != nil {
-				log.Printf("webrtc: local track write error: %v", err)
-				return
+			e.mu.Lock()
+			e.videoTrack = localTrack
+			e.live = true
+			e.streamer = user
+			e.mu.Unlock()
+
+			log.Printf("webrtc: video is H264, passing through")
+			buf := make([]byte, 1500)
+			for {
+				n, _, err := remoteTrack.Read(buf)
+				if err != nil {
+					log.Printf("webrtc: video track read ended: %v", err)
+					return
+				}
+				if _, err := localTrack.Write(buf[:n]); err != nil {
+					return
+				}
 			}
+			return
 		}
+
+		// Non-H264 video (VP8/VP9): transcode to H264 via ffmpeg.
+		log.Printf("webrtc: video is %s, transcoding to H264", codec.MimeType)
+		e.startVideoTranscode(remoteTrack, user)
 	})
 
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
@@ -335,10 +375,196 @@ func (e *WebRTCEngine) removeViewer(resourceID string) {
 	}
 }
 
+// startVideoTranscode transcodes a VP8/VP9 video track to H264 via ffmpeg.
+func (e *WebRTCEngine) startVideoTranscode(remoteTrack *webrtc.TrackRemote, user *UserInfo) {
+	inPort, err := findFreePort()
+	if err != nil {
+		log.Printf("webrtc: transcode: find input port: %v", err)
+		return
+	}
+	outPort, err := findFreePort()
+	if err != nil {
+		log.Printf("webrtc: transcode: find output port: %v", err)
+		return
+	}
+
+	// Create the H264 output track for viewers.
+	h264Track, err := webrtc.NewTrackLocalStaticRTP(
+		webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeH264,
+			ClockRate:   90000,
+			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		},
+		"video", "tstream",
+	)
+	if err != nil {
+		log.Printf("webrtc: transcode: create h264 track: %v", err)
+		return
+	}
+
+	e.mu.Lock()
+	e.videoTrack = h264Track
+	e.live = true
+	e.streamer = user
+	e.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	e.mu.Lock()
+	e.transcodeCancel = cancel
+	e.mu.Unlock()
+
+	// Determine input codec for SDP file.
+	codec := remoteTrack.Codec()
+	var codecName, rtpMap string
+	switch {
+	case strings.EqualFold(codec.MimeType, webrtc.MimeTypeVP8):
+		codecName = "VP8"
+		rtpMap = fmt.Sprintf("%d VP8/90000", codec.PayloadType)
+	case strings.EqualFold(codec.MimeType, webrtc.MimeTypeVP9):
+		codecName = "VP9"
+		rtpMap = fmt.Sprintf("%d VP9/90000", codec.PayloadType)
+	default:
+		codecName = "VP8"
+		rtpMap = fmt.Sprintf("%d VP8/90000", codec.PayloadType)
+	}
+
+	// Write an SDP file so ffmpeg knows the incoming RTP format.
+	sdpContent := fmt.Sprintf("v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=tstream\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=video %d RTP/AVP %d\r\na=rtpmap:%s\r\n",
+		inPort, codec.PayloadType, rtpMap)
+
+	sdpFile, err := os.CreateTemp("", "tstream-transcode-*.sdp")
+	if err != nil {
+		log.Printf("webrtc: transcode: create sdp file: %v", err)
+		cancel()
+		return
+	}
+	sdpPath := sdpFile.Name()
+	sdpFile.WriteString(sdpContent)
+	sdpFile.Close()
+
+	// Detect hardware encoder.
+	hw := hwEncoder()
+
+	ffArgs := []string{
+		"-fflags", "nobuffer",
+		"-flags", "low_delay",
+		"-probesize", "32",
+		"-analyzeduration", "0",
+		"-protocol_whitelist", "file,rtp,udp",
+		"-use_wallclock_as_timestamps", "1",
+		"-i", sdpPath,
+	}
+	ffArgs = append(ffArgs, hw.args...)
+	ffArgs = append(ffArgs,
+		"-vf", hw.vf,
+		"-fps_mode", "cfr",
+		"-r", "30",
+		"-c:v", hw.encoder,
+		"-b:v", "6M",
+		"-maxrate", "8M",
+		"-bufsize", "12M",
+		"-g", "15",
+		"-an",
+		"-f", "rtp",
+		fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", outPort),
+	)
+
+	cmd := exec.CommandContext(ctx, "ffmpeg", ffArgs...)
+	cmd.Stderr = os.Stderr
+
+	// Start UDP listener for ffmpeg's H264 RTP output BEFORE starting ffmpeg.
+	outUDP, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", outPort))
+	if err != nil {
+		log.Printf("webrtc: transcode: listen output: %v", err)
+		os.Remove(sdpPath)
+		cancel()
+		return
+	}
+
+	if err := cmd.Start(); err != nil {
+		log.Printf("webrtc: transcode: start ffmpeg: %v", err)
+		outUDP.Close()
+		os.Remove(sdpPath)
+		cancel()
+		return
+	}
+
+	log.Printf("webrtc: transcoding %s -> H264 via %s (in :%d, out :%d, pt %d)", codecName, hw.encoder, inPort, outPort, codec.PayloadType)
+
+	// Goroutine: read H264 RTP from ffmpeg output and write to the local track.
+	go func() {
+		defer outUDP.Close()
+		buf := make([]byte, 1500)
+		var pktCount int64
+		for {
+			n, _, err := outUDP.ReadFrom(buf)
+			if err != nil {
+				log.Printf("webrtc: transcode: output read ended after %d packets: %v", pktCount, err)
+				return
+			}
+			pkt := &rtp.Packet{}
+			if err := pkt.Unmarshal(buf[:n]); err != nil {
+				continue
+			}
+			pktCount++
+			if pktCount == 1 {
+				log.Printf("webrtc: transcode: first H264 RTP packet received (pt=%d, ssrc=%d)", pkt.PayloadType, pkt.SSRC)
+			} else if pktCount%500 == 0 {
+				log.Printf("webrtc: transcode: forwarded %d H264 packets", pktCount)
+			}
+			if err := h264Track.WriteRTP(pkt); err != nil {
+				log.Printf("webrtc: transcode: WriteRTP error after %d packets: %v", pktCount, err)
+				return
+			}
+		}
+	}()
+
+	// Goroutine: read from the remote WebRTC track and send as RTP to ffmpeg's input.
+	// Use an unconnected UDP socket with WriteTo so packets sent before ffmpeg is
+	// listening are silently dropped instead of causing ECONNREFUSED.
+	go func() {
+		defer cancel()
+		defer os.Remove(sdpPath)
+		defer func() {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}()
+
+		inAddr, err := net.ResolveUDPAddr("udp", fmt.Sprintf("127.0.0.1:%d", inPort))
+		if err != nil {
+			log.Printf("webrtc: transcode: resolve input addr: %v", err)
+			return
+		}
+		inConn, err := net.ListenPacket("udp", "127.0.0.1:0")
+		if err != nil {
+			log.Printf("webrtc: transcode: create sender socket: %v", err)
+			return
+		}
+		defer inConn.Close()
+
+		buf := make([]byte, 1500)
+		for {
+			n, _, readErr := remoteTrack.Read(buf)
+			if readErr != nil {
+				log.Printf("webrtc: transcode: publisher track ended: %v", readErr)
+				return
+			}
+			if _, writeErr := inConn.WriteTo(buf[:n], inAddr); writeErr != nil {
+				log.Printf("webrtc: transcode: write to ffmpeg: %v", writeErr)
+				return
+			}
+		}
+	}()
+}
+
 func (e *WebRTCEngine) stopPublisher() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
+	if e.transcodeCancel != nil {
+		e.transcodeCancel()
+		e.transcodeCancel = nil
+	}
 	if e.publisherPC != nil {
 		e.publisherPC.Close()
 		e.publisherPC = nil

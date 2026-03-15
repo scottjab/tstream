@@ -87,15 +87,16 @@ func (sm *StreamManager) StartRTMPStream(ctx context.Context, conn net.Conn, use
 	rtmpURL := fmt.Sprintf("rtmp://127.0.0.1:%d/live/stream", rtmpPort)
 
 	// Detect hardware encoder.
-	encoder, encoderArgs := hwEncoder()
+	hw := hwEncoder()
 
 	ffArgs := []string{
 		"-listen", "1",
 		"-i", rtmpURL,
 	}
-	ffArgs = append(ffArgs, encoderArgs...)
+	ffArgs = append(ffArgs, hw.args...)
 	ffArgs = append(ffArgs,
-		"-c:v", encoder,
+		"-vf", hw.vf,
+		"-c:v", hw.encoder,
 		"-b:v", "2M",
 		"-an",
 		"-f", "rtp",
@@ -181,39 +182,70 @@ func readRTPLoop(udpConn net.PacketConn, track *webrtc.TrackLocalStaticRTP) {
 
 // hwEncoder probes ffmpeg for a hardware H.264 encoder and returns the encoder
 // name and any extra flags needed. Falls back to libx264 software encoding.
-func hwEncoder() (encoder string, extraArgs []string) {
+// hwEncoderResult holds the encoder name, extra args, and video filter for scaling.
+type hwEncoderResult struct {
+	encoder string
+	args    []string
+	vf      string // video filter for scaling to 720p
+}
+
+func hwEncoder() hwEncoderResult {
 	candidates := []struct {
-		name string
-		args []string
+		name     string
+		args     []string
+		vf       string
+		probeVF  string // video filter needed for probe to succeed
 	}{
-		{"h264_vaapi", []string{"-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload"}},
-		{"h264_nvenc", nil},
-		{"h264_qsv", nil},
+		{
+			name: "h264_nvenc",
+			args: []string{"-preset", "p1", "-tune", "ll", "-rc", "cbr"},
+			vf:   "scale=-2:1080",
+		},
+		{
+			name:    "h264_vaapi",
+			args:    []string{"-vaapi_device", "/dev/dri/renderD128"},
+			vf:      "format=nv12,hwupload,scale_vaapi=w=-2:h=1080",
+			probeVF: "format=nv12,hwupload",
+		},
+		{
+			name: "h264_qsv",
+			args: []string{"-preset", "veryfast"},
+			vf:   "scale=-2:1080",
+		},
 	}
 
+	// Only enumerate once.
+	enumCmd := exec.Command("ffmpeg", "-hide_banner", "-encoders")
+	enumOut, err := enumCmd.Output()
+	if err != nil {
+		log.Printf("stream: no hardware encoder found, using libx264")
+		return hwEncoderResult{"libx264", []string{"-preset", "ultrafast", "-tune", "zerolatency"}, "scale=-2:1080"}
+	}
+	encoderList := string(enumOut)
+
 	for _, c := range candidates {
-		cmd := exec.Command("ffmpeg", "-hide_banner", "-encoders")
-		out, err := cmd.Output()
-		if err != nil {
-			break
+		if !strings.Contains(encoderList, c.name) {
+			continue
 		}
-		if strings.Contains(string(out), c.name) {
-			probe := exec.Command("ffmpeg",
-				"-hide_banner", "-loglevel", "error",
-				"-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",
-			)
-			probeArgs := append([]string{}, c.args...)
-			probeArgs = append(probeArgs, "-c:v", c.name, "-frames:v", "1", "-f", "null", "-")
-			probe.Args = append(probe.Args, probeArgs...)
-			if probe.Run() == nil {
-				log.Printf("stream: using hardware encoder %s", c.name)
-				return c.name, c.args
-			}
+		probeArgs := []string{
+			"-hide_banner", "-loglevel", "error",
+			"-f", "lavfi", "-i", "nullsrc=s=256x256:d=0.1",
+		}
+		probeArgs = append(probeArgs, c.args...)
+		if c.probeVF != "" {
+			probeArgs = append(probeArgs, "-vf", c.probeVF)
+		}
+		probeArgs = append(probeArgs, "-c:v", c.name, "-frames:v", "1", "-f", "null", "-")
+
+		probe := exec.Command("ffmpeg", probeArgs...)
+		if probe.Run() == nil {
+			log.Printf("stream: using hardware encoder %s", c.name)
+			return hwEncoderResult{c.name, c.args, c.vf}
 		}
 	}
 
 	log.Printf("stream: no hardware encoder found, using libx264")
-	return "libx264", []string{"-preset", "veryfast", "-tune", "zerolatency"}
+	return hwEncoderResult{"libx264", []string{"-preset", "ultrafast", "-tune", "zerolatency"}, "scale=-2:1080"}
 }
 
 // findFreePort finds an available TCP port by listening on :0.

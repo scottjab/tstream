@@ -794,7 +794,8 @@ footer a {
     color: var(--text-secondary);
 }
 
-.device-selectors select {
+.device-selectors select,
+.device-selectors input[type="text"] {
     padding: 0.45rem 0.6rem;
     background: var(--bg-input);
     color: var(--text-primary);
@@ -804,10 +805,14 @@ footer a {
     font-family: inherit;
     outline: none;
     transition: border-color var(--transition-fast);
+}
+
+.device-selectors select {
     cursor: pointer;
 }
 
-.device-selectors select:focus {
+.device-selectors select:focus,
+.device-selectors input[type="text"]:focus {
     border-color: var(--accent-primary);
 }
 

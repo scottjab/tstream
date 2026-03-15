@@ -96,11 +96,24 @@
 
     function initWHEP() {
         destroyWHEP();
+        console.log('tstream: initWHEP starting');
 
         var pc = new RTCPeerConnection({});
 
         pc.ontrack = function (event) {
-            video.srcObject = event.streams[0];
+            console.log('tstream: received track:', event.track.kind, event.track.id,
+                'streams:', event.streams.length,
+                'readyState:', event.track.readyState,
+                'muted:', event.track.muted);
+            if (event.streams.length === 0) {
+                console.warn('tstream: no streams in ontrack event, creating manual stream');
+                if (!video.srcObject) {
+                    video.srcObject = new MediaStream();
+                }
+                video.srcObject.addTrack(event.track);
+            } else {
+                video.srcObject = event.streams[0];
+            }
             video.muted = true;
             video.play().then(function () {
                 // Unmute after autoplay succeeds.
@@ -113,14 +126,24 @@
         };
 
         pc.onconnectionstatechange = function () {
+            console.log('tstream: viewer connection state:', pc.connectionState);
             if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
                 destroyWHEP();
             }
         };
 
-        // Receive-only transceivers.
-        pc.addTransceiver('video', { direction: 'recvonly' });
+        // Receive-only transceivers, preferring H264 for iOS/Safari compatibility.
+        var videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
         pc.addTransceiver('audio', { direction: 'recvonly' });
+
+        if (videoTransceiver.setCodecPreferences) {
+            var allCodecs = RTCRtpReceiver.getCapabilities('video').codecs;
+            var h264 = allCodecs.filter(function (c) { return c.mimeType === 'video/H264'; });
+            var others = allCodecs.filter(function (c) { return c.mimeType !== 'video/H264'; });
+            if (h264.length > 0) {
+                videoTransceiver.setCodecPreferences(h264.concat(others));
+            }
+        }
 
         pc.createOffer().then(function (offer) {
             return pc.setLocalDescription(offer);
@@ -213,6 +236,7 @@
         fetch('/api/status')
             .then(function (r) { return r.json(); })
             .then(function (status) {
+                console.log('tstream: status poll:', JSON.stringify(status));
                 setLiveState(status);
             })
             .catch(function () {})
