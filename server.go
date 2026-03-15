@@ -69,6 +69,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /ws/chat", s.handleChatWS)
 
+	mux.HandleFunc("POST /api/title", s.handleSetTitle)
+
 	// WHIP/WHEP signaling endpoints.
 	mux.HandleFunc("POST /whip", s.handleWHIP)
 	mux.HandleFunc("DELETE /whip/resource/{id}", s.handleWHIPDelete)
@@ -173,15 +175,41 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Streamer *UserInfo `json:"streamer"`
 		Viewers  int32     `json:"viewers"`
 		Hostname string    `json:"hostname"`
+		Title    string    `json:"title"`
 	}{
 		Live:     s.engine.IsLive(),
 		Streamer: s.engine.Streamer(),
 		Viewers:  s.engine.ViewerCount(),
 		Hostname: s.hostname(),
+		Title:    s.engine.Title(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(status)
+}
+
+func (s *Server) handleSetTitle(w http.ResponseWriter, r *http.Request) {
+	user, err := identifyRequest(r, s.lc)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	if !s.canBroadcast(user) {
+		http.Error(w, "not authorized", http.StatusForbidden)
+		return
+	}
+
+	var req struct {
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+
+	s.engine.SetTitle(req.Title)
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleWHIP(w http.ResponseWriter, r *http.Request) {

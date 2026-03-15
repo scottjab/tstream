@@ -18,6 +18,7 @@ type WebRTCEngine struct {
 	api         *webrtc.API
 	live        bool
 	streamer    *UserInfo
+	title       string
 	viewerCount atomic.Int32
 
 	publisherPC *webrtc.PeerConnection
@@ -110,6 +111,20 @@ func (e *WebRTCEngine) Streamer() *UserInfo {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.streamer
+}
+
+// Title returns the current stream title.
+func (e *WebRTCEngine) Title() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.title
+}
+
+// SetTitle sets the stream title.
+func (e *WebRTCEngine) SetTitle(title string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.title = title
 }
 
 // ViewerCount returns the current number of viewers.
@@ -330,6 +345,7 @@ func (e *WebRTCEngine) stopPublisher() {
 	}
 	e.live = false
 	e.streamer = nil
+	e.title = ""
 	e.videoTrack = nil
 	e.audioTrack = nil
 

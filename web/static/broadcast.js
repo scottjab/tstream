@@ -21,6 +21,7 @@
     var chatForm = document.getElementById('chat-form');
     var chatInput = document.getElementById('chat-input');
     var chatUserCount = document.getElementById('chat-user-count');
+    var streamTitleInput = document.getElementById('stream-title');
     var toastContainer = document.getElementById('toast-container');
 
     // ==================== State ====================
@@ -270,6 +271,17 @@
             stopBtn.disabled = false;
             sourceCameraBtn.disabled = true;
             sourceScreenBtn.disabled = true;
+
+            // Send stream title.
+            var title = streamTitleInput ? streamTitleInput.value.trim() : '';
+            if (title) {
+                fetch('/api/title', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ title: title })
+                }).catch(function () {});
+            }
+
             showToast('You are now live!', 'success');
         }).catch(function (err) {
             showToast('Connection error: ' + err.message, 'error');
@@ -303,6 +315,22 @@
         sourceScreenBtn.disabled = false;
 
         showToast('Stream ended', 'error');
+    }
+
+    // ==================== Title Update ====================
+    if (streamTitleInput) {
+        var titleTimeout = null;
+        streamTitleInput.addEventListener('input', function () {
+            if (!isStreaming) return;
+            clearTimeout(titleTimeout);
+            titleTimeout = setTimeout(function () {
+                fetch('/api/title', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ title: streamTitleInput.value.trim() })
+                }).catch(function () {});
+            }, 500);
+        });
     }
 
     // ==================== Copy to Clipboard ====================

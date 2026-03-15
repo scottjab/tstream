@@ -51,8 +51,10 @@
                 <div class="streamer-info">
                     {{if .IsLive}}
                         <span class="streamer-name" id="streamer-name">{{.Streamer.DisplayName}}</span>
+                        <span class="stream-title" id="stream-title"></span>
                     {{else}}
                         <span class="streamer-name" id="streamer-name">--</span>
+                        <span class="stream-title" id="stream-title"></span>
                     {{end}}
                 </div>
                 <div class="stream-meta">

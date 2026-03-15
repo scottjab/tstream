@@ -15,6 +15,7 @@
     var chatUserCount = document.getElementById('chat-user-count');
     var streamerName = document.getElementById('streamer-name');
     var uptimeEl = document.getElementById('uptime');
+    var streamTitleEl = document.getElementById('stream-title');
     var toastContainer = document.getElementById('toast-container');
 
     // ==================== State ====================
@@ -178,7 +179,10 @@
             }
 
             if (status.streamer) {
-                streamerName.textContent = status.streamer;
+                streamerName.textContent = status.streamer.display_name || status.streamer.login_name;
+            }
+            if (streamTitleEl) {
+                streamTitleEl.textContent = status.title || '';
             }
         } else {
             offlineOverlay.style.display = '';
@@ -193,6 +197,7 @@
                 }
                 if (uptimeEl) uptimeEl.textContent = '00:00';
                 streamerName.textContent = '--';
+                if (streamTitleEl) streamTitleEl.textContent = '';
                 showToast('Stream has ended', 'error');
             }
         }
