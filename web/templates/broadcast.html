@@ -57,6 +57,15 @@
                         </label>
                     </div>
 
+                    <div class="device-selectors mb-1 hidden" id="screen-audio-options">
+                        <label>
+                            Microphone
+                            <select id="screen-mic-select">
+                                <option value="">None</option>
+                            </select>
+                        </label>
+                    </div>
+
                     <div class="device-selectors mb-1">
                         <label>
                             Stream Title
@@ -89,7 +98,7 @@
                 <div class="rtmp-field">
                     <span class="field-label">Stream Key</span>
                     <div class="field-value">
-                        <code id="rtmp-key"><span class="key-hidden" id="key-hidden">&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;</span><span class="hidden" id="key-visible">stream</span></code>
+                        <code id="rtmp-key"><span class="key-hidden" id="key-hidden">&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;</span><span class="hidden" id="key-visible">{{.StreamKey}}</span></code>
                         <button type="button" class="btn btn-sm btn-icon" id="toggle-key" title="Show/Hide key">&#128065;</button>
                         <button type="button" class="btn btn-sm btn-icon" id="copy-key" title="Copy key">&#128203;</button>
                     </div>

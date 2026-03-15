@@ -280,7 +280,14 @@
 
         if (data.type === 'system') {
             div.className = 'chat-msg system-msg';
-            div.textContent = data.content;
+            if (data.user) {
+                var sysUser = document.createElement('em');
+                sysUser.textContent = data.user;
+                div.appendChild(sysUser);
+                div.appendChild(document.createTextNode(' ' + data.content));
+            } else {
+                div.textContent = data.content;
+            }
         } else {
             div.className = 'chat-msg';
 

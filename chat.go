@@ -77,7 +77,8 @@ func (h *ChatHub) Run() {
 			// Broadcast join notification.
 			h.broadcastMsg(ChatMessage{
 				Type:      "system",
-				Content:   client.user.DisplayName + " joined the chat",
+				User:      client.user.DisplayName,
+				Content:   "joined the chat",
 				Timestamp: time.Now().UTC().Format(time.RFC3339),
 			})
 
@@ -87,7 +88,8 @@ func (h *ChatHub) Run() {
 				close(client.send)
 				h.broadcastMsg(ChatMessage{
 					Type:      "system",
-					Content:   client.user.DisplayName + " left the chat",
+					User:      client.user.DisplayName,
+					Content:   "left the chat",
 					Timestamp: time.Now().UTC().Format(time.RFC3339),
 				})
 			}

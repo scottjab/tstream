@@ -23,6 +23,8 @@
     var chatUserCount = document.getElementById('chat-user-count');
     var streamTitleInput = document.getElementById('stream-title');
     var toastContainer = document.getElementById('toast-container');
+    var screenAudioOptions = document.getElementById('screen-audio-options');
+    var screenMicSelect = document.getElementById('screen-mic-select');
 
     // ==================== State ====================
     var mediaStream = null;      // original capture (used for preview)
@@ -39,6 +41,7 @@
     var sourceMode = 'camera'; // 'camera' or 'screen'
     var isStreaming = false;
     var keyShown = false;
+    var micStream = null; // microphone stream for screen share mode
 
     // ==================== Toast Notifications ====================
     function showToast(message, type) {
@@ -91,6 +94,7 @@
         navigator.mediaDevices.enumerateDevices().then(function (devices) {
             cameraSelect.innerHTML = '<option value="">Default camera</option>';
             micSelect.innerHTML = '<option value="">Default microphone</option>';
+            screenMicSelect.innerHTML = '<option value="">None</option>';
 
             devices.forEach(function (device) {
                 var option = document.createElement('option');
@@ -102,6 +106,9 @@
                 } else if (device.kind === 'audioinput') {
                     option.textContent = device.label || ('Microphone ' + (micSelect.options.length));
                     micSelect.appendChild(option);
+                    // Also add to the screen share mic dropdown.
+                    var option2 = option.cloneNode(true);
+                    screenMicSelect.appendChild(option2);
                 }
             });
         }).catch(function () {});
@@ -124,6 +131,7 @@
         sourceCameraBtn.classList.add('active');
         sourceScreenBtn.classList.remove('active');
         deviceSelectors.classList.remove('hidden');
+        screenAudioOptions.classList.add('hidden');
         preview.classList.add('mirror');
         stopPreview();
         startPreview();
@@ -135,6 +143,7 @@
         sourceScreenBtn.classList.add('active');
         sourceCameraBtn.classList.remove('active');
         deviceSelectors.classList.add('hidden');
+        screenAudioOptions.classList.remove('hidden');
         preview.classList.remove('mirror');
         stopPreview();
         startPreview();
@@ -322,6 +331,27 @@
         setStatus('Connecting...', false);
         startBtn.disabled = true;
 
+        // If screen sharing with a mic selected, capture mic and add its audio track.
+        if (sourceMode === 'screen' && screenMicSelect.value) {
+            var micConstraints = { audio: { deviceId: { exact: screenMicSelect.value } } };
+            navigator.mediaDevices.getUserMedia(micConstraints)
+                .then(function (mic) {
+                    micStream = mic;
+                    broadcastStream = new MediaStream();
+                    // Add video from screen capture.
+                    mediaStream.getVideoTracks().forEach(function (t) { broadcastStream.addTrack(t); });
+                    // Add mic audio (instead of or in addition to system audio).
+                    mic.getAudioTracks().forEach(function (t) { broadcastStream.addTrack(t); });
+                    startWHIP();
+                })
+                .catch(function (err) {
+                    showToast('Microphone error: ' + err.message, 'error');
+                    startBtn.disabled = false;
+                    setStatus('Ready', false);
+                });
+            return;
+        }
+
         broadcastStream = mediaStream;
         startWHIP();
     });
@@ -425,6 +455,11 @@
 
         destroyCanvasStream();
 
+        if (micStream) {
+            micStream.getTracks().forEach(function (t) { t.stop(); });
+            micStream = null;
+        }
+
         if (peerConnection) {
             peerConnection.close();
             peerConnection = null;
@@ -495,7 +530,7 @@
     });
 
     copyKeyBtn.addEventListener('click', function () {
-        copyToClipboard('stream');
+        copyToClipboard(keyVisible.textContent);
     });
 
     // Toggle stream key visibility
@@ -516,7 +551,14 @@
 
         if (data.type === 'system') {
             div.className = 'chat-msg system-msg';
-            div.textContent = data.content;
+            if (data.user) {
+                var sysUser = document.createElement('em');
+                sysUser.textContent = data.user;
+                div.appendChild(sysUser);
+                div.appendChild(document.createTextNode(' ' + data.content));
+            } else {
+                div.textContent = data.content;
+            }
         } else {
             div.className = 'chat-msg';
 

@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -29,6 +31,7 @@ type PageData struct {
 	Streamer     *UserInfo
 	CanBroadcast bool
 	Viewers      int32
+	StreamKey    string
 }
 
 // Server is the main HTTP server holding all dependencies.
@@ -40,6 +43,7 @@ type Server struct {
 	stream       *StreamManager
 	broadcasters []string
 	tmpl         *template.Template
+	streamKey    string
 }
 
 // NewServer creates a new Server and parses embedded templates.
@@ -48,6 +52,14 @@ func NewServer(ts *tsnet.Server, lc *local.Client, chat *ChatHub, engine *WebRTC
 	if err != nil {
 		log.Fatalf("server: failed to parse templates: %v", err)
 	}
+
+	// Generate a random stream key for OBS RTMP.
+	keyBytes := make([]byte, 16)
+	if _, err := rand.Read(keyBytes); err != nil {
+		log.Fatalf("server: generate stream key: %v", err)
+	}
+	streamKey := "tstream-" + hex.EncodeToString(keyBytes)
+
 	return &Server{
 		ts:           ts,
 		lc:           lc,
@@ -56,6 +68,7 @@ func NewServer(ts *tsnet.Server, lc *local.Client, chat *ChatHub, engine *WebRTC
 		stream:       stream,
 		broadcasters: broadcasters,
 		tmpl:         tmpl,
+		streamKey:    streamKey,
 	}
 }
 
@@ -158,6 +171,7 @@ func (s *Server) handleBroadcast(w http.ResponseWriter, r *http.Request) {
 	data := PageData{
 		User:         user,
 		Hostname:     s.hostname(),
+		StreamKey:    s.streamKey,
 		IsLive:       s.engine.IsLive(),
 		Streamer:     s.engine.Streamer(),
 		CanBroadcast: true,

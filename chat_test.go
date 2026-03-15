@@ -57,8 +57,11 @@ func TestChatHubRegisterUnregister(t *testing.T) {
 	if joinMsg.Type != "system" {
 		t.Errorf("join message type = %q, want %q", joinMsg.Type, "system")
 	}
-	if joinMsg.Content != "Test User joined the chat" {
-		t.Errorf("join message content = %q, want %q", joinMsg.Content, "Test User joined the chat")
+	if joinMsg.Content != "joined the chat" {
+		t.Errorf("join message content = %q, want %q", joinMsg.Content, "joined the chat")
+	}
+	if joinMsg.User != "Test User" {
+		t.Errorf("join message user = %q, want %q", joinMsg.User, "Test User")
 	}
 
 	// Unregister
