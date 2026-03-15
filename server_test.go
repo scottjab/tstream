@@ -33,40 +33,29 @@ func TestCanBroadcast(t *testing.T) {
 	}
 }
 
-func TestHandleStatus(t *testing.T) {
-	sm := NewStreamManager()
-	defer sm.Stop()
+func TestWebRTCEngineState(t *testing.T) {
+	engine := NewWebRTCEngine()
+	defer engine.Stop()
 
-	// Validate stream manager state used by the status endpoint
-	if sm.IsLive() {
+	if engine.IsLive() {
 		t.Error("should not be live initially")
 	}
-	if sm.ViewerCount() != 0 {
+	if engine.ViewerCount() != 0 {
 		t.Error("viewer count should be 0 initially")
 	}
-	if sm.Streamer() != nil {
+	if engine.Streamer() != nil {
 		t.Error("streamer should be nil initially")
 	}
 
-	// Simulate live state
-	sm.mu.Lock()
-	sm.live = true
-	sm.streamer = &UserInfo{LoginName: "broadcaster", DisplayName: "Broadcaster"}
-	sm.mu.Unlock()
-	sm.AddViewer()
-	sm.AddViewer()
+	engine.AddViewer()
+	engine.AddViewer()
+	if engine.ViewerCount() != 2 {
+		t.Errorf("viewer count = %d, want 2", engine.ViewerCount())
+	}
 
-	if !sm.IsLive() {
-		t.Error("should be live after setting state")
-	}
-	if sm.ViewerCount() != 2 {
-		t.Errorf("viewer count = %d, want 2", sm.ViewerCount())
-	}
-	if sm.Streamer() == nil {
-		t.Error("streamer should not be nil")
-	}
-	if sm.Streamer().LoginName != "broadcaster" {
-		t.Errorf("streamer LoginName = %q, want %q", sm.Streamer().LoginName, "broadcaster")
+	engine.RemoveViewer()
+	if engine.ViewerCount() != 1 {
+		t.Errorf("viewer count = %d, want 1", engine.ViewerCount())
 	}
 }
 

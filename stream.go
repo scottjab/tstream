@@ -6,157 +6,119 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/pion/rtp"
+	"github.com/pion/webrtc/v4"
 )
 
-// StreamManager manages the ffmpeg process lifecycle and HLS output.
-type StreamManager struct {
-	mu          sync.RWMutex
-	live        bool
-	streamer    *UserInfo
-	hlsDir      string
-	cmd         *exec.Cmd
-	cmdCancel   context.CancelFunc
-	viewerCount atomic.Int32
-}
+// StreamManager handles the RTMP-to-WebRTC bridge via ffmpeg.
+type StreamManager struct{}
 
-// NewStreamManager creates a new StreamManager with a temporary HLS directory.
+// NewStreamManager creates a new StreamManager.
 func NewStreamManager() *StreamManager {
-	dir, err := os.MkdirTemp("", "tstream-hls-*")
-	if err != nil {
-		log.Fatalf("stream: failed to create temp dir: %v", err)
-	}
-	log.Printf("stream: HLS directory: %s", dir)
-	return &StreamManager{
-		hlsDir: dir,
-	}
+	return &StreamManager{}
 }
 
-// IsLive returns whether a stream is currently active.
-func (sm *StreamManager) IsLive() bool {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	return sm.live
-}
+// Stop is a no-op; cleanup is handled by WebRTCEngine.
+func (sm *StreamManager) Stop() {}
 
-// Streamer returns the current streamer's identity, or nil if not live.
-func (sm *StreamManager) Streamer() *UserInfo {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	return sm.streamer
-}
-
-// HLSDir returns the path to the HLS output directory.
-func (sm *StreamManager) HLSDir() string {
-	return sm.hlsDir
-}
-
-// AddViewer increments the viewer count.
-func (sm *StreamManager) AddViewer() {
-	sm.viewerCount.Add(1)
-}
-
-// RemoveViewer decrements the viewer count.
-func (sm *StreamManager) RemoveViewer() {
-	sm.viewerCount.Add(-1)
-}
-
-// ViewerCount returns the current number of viewers.
-func (sm *StreamManager) ViewerCount() int32 {
-	return sm.viewerCount.Load()
-}
-
-// Stop kills the ffmpeg process and cleans up the HLS directory.
-func (sm *StreamManager) Stop() {
-	sm.StopStream()
-	os.RemoveAll(sm.hlsDir)
-}
-
-// StopStream stops the current stream if one is running.
-func (sm *StreamManager) StopStream() {
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-
-	if sm.cmdCancel != nil {
-		sm.cmdCancel()
-		sm.cmdCancel = nil
-	}
-	if sm.cmd != nil && sm.cmd.Process != nil {
-		_ = sm.cmd.Process.Kill()
-		_ = sm.cmd.Wait()
-		sm.cmd = nil
-	}
-	sm.live = false
-	sm.streamer = nil
-	sm.cleanHLS()
-}
-
-// StartRTMPStream accepts an inbound RTMP connection from OBS and proxies it
-// to a local ffmpeg -listen instance that produces HLS output.
-func (sm *StreamManager) StartRTMPStream(ctx context.Context, conn net.Conn, user *UserInfo) error {
+// StartRTMPStream accepts an inbound RTMP connection from OBS, transcodes it
+// to RTP via ffmpeg, and feeds the RTP packets into the WebRTC engine.
+func (sm *StreamManager) StartRTMPStream(ctx context.Context, conn net.Conn, user *UserInfo, engine *WebRTCEngine) error {
 	defer conn.Close()
 
-	sm.mu.Lock()
-	if sm.live {
-		sm.mu.Unlock()
+	if engine.IsLive() {
 		return fmt.Errorf("stream already live")
 	}
-	sm.live = true
-	sm.streamer = user
-	sm.mu.Unlock()
 
+	// Find free ports for the RTMP listener and RTP output.
+	rtmpPort, err := findFreePort()
+	if err != nil {
+		return fmt.Errorf("find rtmp port: %w", err)
+	}
+	videoRTPPort, err := findFreePort()
+	if err != nil {
+		return fmt.Errorf("find video rtp port: %w", err)
+	}
+	audioRTPPort, err := findFreePort()
+	if err != nil {
+		return fmt.Errorf("find audio rtp port: %w", err)
+	}
+
+	// Create local tracks for the WebRTC engine.
+	videoTrack, err := webrtc.NewTrackLocalStaticRTP(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000},
+		"video", "tstream-rtmp",
+	)
+	if err != nil {
+		return fmt.Errorf("create video track: %w", err)
+	}
+	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2},
+		"audio", "tstream-rtmp",
+	)
+	if err != nil {
+		return fmt.Errorf("create audio track: %w", err)
+	}
+
+	// Register the tracks with the engine so viewers can connect.
+	engine.SetRTMPTracks(videoTrack, audioTrack, user)
 	defer func() {
-		sm.mu.Lock()
-		sm.live = false
-		sm.streamer = nil
-		sm.mu.Unlock()
-		sm.cleanHLS()
+		engine.stopPublisher()
 		log.Printf("stream: RTMP stream from %s ended", user.LoginName)
 	}()
 
-	port, err := findFreePort()
+	// Start UDP listeners to receive RTP from ffmpeg.
+	videoUDP, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", videoRTPPort))
 	if err != nil {
-		return fmt.Errorf("find free port: %w", err)
+		return fmt.Errorf("listen video rtp: %w", err)
 	}
+	defer videoUDP.Close()
 
-	rtmpURL := fmt.Sprintf("rtmp://127.0.0.1:%d/live/stream", port)
-	outputPath := filepath.Join(sm.hlsDir, "stream.m3u8")
+	audioUDP, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", audioRTPPort))
+	if err != nil {
+		return fmt.Errorf("listen audio rtp: %w", err)
+	}
+	defer audioUDP.Close()
+
+	rtmpURL := fmt.Sprintf("rtmp://127.0.0.1:%d/live/stream", rtmpPort)
+
+	// Detect hardware encoder.
+	encoder, encoderArgs := hwEncoder()
+
+	ffArgs := []string{
+		"-listen", "1",
+		"-i", rtmpURL,
+	}
+	ffArgs = append(ffArgs, encoderArgs...)
+	ffArgs = append(ffArgs,
+		"-c:v", encoder,
+		"-b:v", "2M",
+		"-an",
+		"-f", "rtp",
+		fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", videoRTPPort),
+		"-vn",
+		"-c:a", "libopus",
+		"-b:a", "128k",
+		"-f", "rtp",
+		fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", audioRTPPort),
+	)
 
 	ffCtx, ffCancel := context.WithCancel(ctx)
 	defer ffCancel()
 
-	sm.mu.Lock()
-	sm.cmdCancel = ffCancel
-	sm.cmd = exec.CommandContext(ffCtx, "ffmpeg",
-		"-listen", "1",
-		"-i", rtmpURL,
-		"-c:v", "copy",
-		"-c:a", "aac",
-		"-b:a", "128k",
-		"-f", "hls",
-		"-hls_time", "2",
-		"-hls_list_size", "6",
-		"-hls_flags", "delete_segments+append_list",
-		outputPath,
-	)
-	sm.cmd.Stdout = os.Stdout
-	sm.cmd.Stderr = os.Stderr
-	if err := sm.cmd.Start(); err != nil {
-		sm.mu.Unlock()
+	cmd := exec.CommandContext(ffCtx, "ffmpeg", ffArgs...)
+	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start ffmpeg: %w", err)
 	}
-	sm.mu.Unlock()
 
-	log.Printf("stream: waiting for ffmpeg RTMP listener on port %d", port)
+	log.Printf("stream: waiting for ffmpeg RTMP listener on port %d", rtmpPort)
 
-	// Wait for ffmpeg to start listening.
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	// Wait for ffmpeg to start listening on RTMP.
+	addr := fmt.Sprintf("127.0.0.1:%d", rtmpPort)
 	deadline := time.Now().Add(3 * time.Second)
 	var ffConn net.Conn
 	for time.Now().Before(deadline) {
@@ -171,111 +133,48 @@ func (sm *StreamManager) StartRTMPStream(ctx context.Context, conn net.Conn, use
 	}
 	defer ffConn.Close()
 
-	log.Printf("stream: RTMP proxy active for %s", user.LoginName)
+	log.Printf("stream: RTMP proxy active for %s (video RTP :%d, audio RTP :%d)", user.LoginName, videoRTPPort, audioRTPPort)
+
+	// Start RTP reader goroutines.
+	done := make(chan struct{}, 3)
+
+	go func() {
+		defer func() { done <- struct{}{} }()
+		readRTPLoop(videoUDP, videoTrack)
+	}()
+	go func() {
+		defer func() { done <- struct{}{} }()
+		readRTPLoop(audioUDP, audioTrack)
+	}()
 
 	// Bidirectional proxy between OBS connection and ffmpeg.
-	done := make(chan struct{}, 2)
 	go func() {
+		defer func() { done <- struct{}{} }()
 		_, _ = io.Copy(ffConn, conn)
-		done <- struct{}{}
 	}()
 	go func() {
 		_, _ = io.Copy(conn, ffConn)
-		done <- struct{}{}
 	}()
 
-	// Wait for either direction to finish.
+	// Wait for any goroutine to finish (stream ended).
 	<-done
-	return nil
+	return cmd.Wait()
 }
 
-// StartBrowserStream reads WebM data from r (piped from a WebSocket) and
-// transcodes it to HLS via ffmpeg.
-func (sm *StreamManager) StartBrowserStream(ctx context.Context, r io.Reader, user *UserInfo) error {
-	sm.mu.Lock()
-	if sm.live {
-		sm.mu.Unlock()
-		return fmt.Errorf("stream already live")
-	}
-	sm.live = true
-	sm.streamer = user
-	sm.mu.Unlock()
-
-	defer func() {
-		sm.mu.Lock()
-		sm.live = false
-		sm.streamer = nil
-		sm.mu.Unlock()
-		sm.cleanHLS()
-		log.Printf("stream: browser stream from %s ended", user.LoginName)
-	}()
-
-	outputPath := filepath.Join(sm.hlsDir, "stream.m3u8")
-
-	ffCtx, ffCancel := context.WithCancel(ctx)
-	defer ffCancel()
-
-	encoder, encoderArgs := hwEncoder()
-
-	args := []string{
-		"-f", "webm",
-		"-i", "pipe:0",
-	}
-	args = append(args, encoderArgs...)
-	args = append(args,
-		"-c:v", encoder,
-		"-c:a", "aac",
-		"-b:a", "128k",
-		"-f", "hls",
-		"-hls_time", "2",
-		"-hls_list_size", "6",
-		"-hls_flags", "delete_segments+append_list",
-		outputPath,
-	)
-
-	cmd := exec.CommandContext(ffCtx, "ffmpeg", args...)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("stdin pipe: %w", err)
-	}
-
-	sm.mu.Lock()
-	sm.cmd = cmd
-	sm.cmdCancel = ffCancel
-	sm.mu.Unlock()
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start ffmpeg: %w", err)
-	}
-
-	log.Printf("stream: browser stream active for %s", user.LoginName)
-
-	_, copyErr := io.Copy(stdin, r)
-	stdin.Close()
-
-	waitErr := cmd.Wait()
-	if copyErr != nil {
-		return fmt.Errorf("copy to ffmpeg: %w", copyErr)
-	}
-	if waitErr != nil && ctx.Err() == nil {
-		return fmt.Errorf("ffmpeg exited: %w", waitErr)
-	}
-	return nil
-}
-
-// cleanHLS removes all HLS segment and playlist files from the HLS directory.
-func (sm *StreamManager) cleanHLS() {
-	entries, err := os.ReadDir(sm.hlsDir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		ext := filepath.Ext(e.Name())
-		if ext == ".ts" || ext == ".m3u8" {
-			os.Remove(filepath.Join(sm.hlsDir, e.Name()))
+// readRTPLoop reads RTP packets from a UDP connection and writes them to a WebRTC track.
+func readRTPLoop(udpConn net.PacketConn, track *webrtc.TrackLocalStaticRTP) {
+	buf := make([]byte, 1500)
+	for {
+		n, _, err := udpConn.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		pkt := &rtp.Packet{}
+		if err := pkt.Unmarshal(buf[:n]); err != nil {
+			continue
+		}
+		if err := track.WriteRTP(pkt); err != nil {
+			return
 		}
 	}
 }
@@ -283,7 +182,6 @@ func (sm *StreamManager) cleanHLS() {
 // hwEncoder probes ffmpeg for a hardware H.264 encoder and returns the encoder
 // name and any extra flags needed. Falls back to libx264 software encoding.
 func hwEncoder() (encoder string, extraArgs []string) {
-	// Preferred hardware encoders in order of priority.
 	candidates := []struct {
 		name string
 		args []string
@@ -300,7 +198,6 @@ func hwEncoder() (encoder string, extraArgs []string) {
 			break
 		}
 		if strings.Contains(string(out), c.name) {
-			// Verify the encoder actually initialises (e.g. driver present).
 			probe := exec.Command("ffmpeg",
 				"-hide_banner", "-loglevel", "error",
 				"-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",

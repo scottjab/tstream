@@ -52,10 +52,13 @@ func main() {
 	chat := NewChatHub()
 	go chat.Run()
 
+	engine := NewWebRTCEngine()
+	defer engine.Stop()
+
 	stream := NewStreamManager()
 	defer stream.Stop()
 
-	srv := NewServer(ts, lc, chat, stream, broadcasters)
+	srv := NewServer(ts, lc, chat, engine, stream, broadcasters)
 
 	// Listen for RTMP on :1935 (TCP).
 	rtmpLn, err := ts.Listen("tcp", ":1935")

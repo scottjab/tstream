@@ -1,4 +1,4 @@
-// tstream Broadcaster - Media capture, streaming, and chat
+// tstream Broadcaster - WebRTC (WHIP) + Chat
 (function () {
     'use strict';
 
@@ -25,8 +25,8 @@
 
     // ==================== State ====================
     var mediaStream = null;
-    var mediaRecorder = null;
-    var broadcastWs = null;
+    var peerConnection = null;
+    var whipResourceURL = null;
     var chatWs = null;
     var chatReconnectDelay = 1000;
     var chatAutoScroll = true;
@@ -201,21 +201,19 @@
     // Start initial preview
     startPreview();
 
-    // ==================== Streaming ====================
-    function getMimeType() {
-        var types = [
-            'video/webm;codecs=vp8,opus',
-            'video/webm;codecs=vp9,opus',
-            'video/webm;codecs=vp8',
-            'video/webm;codecs=h264,opus',
-            'video/webm'
-        ];
-        for (var i = 0; i < types.length; i++) {
-            if (MediaRecorder.isTypeSupported(types[i])) {
-                return types[i];
+    // ==================== WebRTC (WHIP) Streaming ====================
+    function waitForICEGathering(pc) {
+        return new Promise(function (resolve) {
+            if (pc.iceGatheringState === 'complete') {
+                resolve();
+                return;
             }
-        }
-        return '';
+            pc.addEventListener('icegatheringstatechange', function () {
+                if (pc.iceGatheringState === 'complete') {
+                    resolve();
+                }
+            });
+        });
     }
 
     startBtn.addEventListener('click', function () {
@@ -226,42 +224,46 @@
             return;
         }
 
-        var proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-        broadcastWs = new WebSocket(proto + '//' + location.host + '/ws/broadcast');
-        broadcastWs.binaryType = 'arraybuffer';
-
         setStatus('Connecting...', false);
         startBtn.disabled = true;
 
-        broadcastWs.onopen = function () {
-            var mimeType = getMimeType();
-            var options = {};
-            if (mimeType) {
-                options.mimeType = mimeType;
-            }
+        var pc = new RTCPeerConnection({});
 
-            try {
-                mediaRecorder = new MediaRecorder(mediaStream, options);
-            } catch (err) {
-                showToast('MediaRecorder error: ' + err.message, 'error');
-                setStatus('Error', false);
-                startBtn.disabled = false;
-                broadcastWs.close();
-                return;
-            }
+        // Add all tracks from the media stream.
+        mediaStream.getTracks().forEach(function (track) {
+            pc.addTrack(track, mediaStream);
+        });
 
-            mediaRecorder.ondataavailable = function (e) {
-                if (e.data.size > 0 && broadcastWs && broadcastWs.readyState === WebSocket.OPEN) {
-                    broadcastWs.send(e.data);
+        pc.onconnectionstatechange = function () {
+            if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+                if (isStreaming) {
+                    stopStreaming();
                 }
-            };
+            }
+        };
 
-            mediaRecorder.onerror = function () {
-                showToast('Recording error', 'error');
-                stopStreaming();
-            };
-
-            mediaRecorder.start(1000);
+        pc.createOffer().then(function (offer) {
+            return pc.setLocalDescription(offer);
+        }).then(function () {
+            return waitForICEGathering(pc);
+        }).then(function () {
+            return fetch('/whip', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/sdp' },
+                body: pc.localDescription.sdp
+            });
+        }).then(function (response) {
+            if (response.status !== 201) {
+                return response.text().then(function (text) {
+                    throw new Error(text || 'WHIP failed');
+                });
+            }
+            whipResourceURL = response.headers.get('Location');
+            return response.text();
+        }).then(function (answerSDP) {
+            return pc.setRemoteDescription({ type: 'answer', sdp: answerSDP });
+        }).then(function () {
+            peerConnection = pc;
             isStreaming = true;
             setStatus('LIVE', true);
             startBtn.disabled = true;
@@ -269,20 +271,12 @@
             sourceCameraBtn.disabled = true;
             sourceScreenBtn.disabled = true;
             showToast('You are now live!', 'success');
-        };
-
-        broadcastWs.onclose = function () {
-            if (isStreaming) {
-                stopStreaming();
-            } else {
-                setStatus('Disconnected', false);
-                startBtn.disabled = false;
-            }
-        };
-
-        broadcastWs.onerror = function () {
-            showToast('Connection error', 'error');
-        };
+        }).catch(function (err) {
+            showToast('Connection error: ' + err.message, 'error');
+            setStatus('Error', false);
+            startBtn.disabled = false;
+            pc.close();
+        });
     });
 
     stopBtn.addEventListener('click', function () {
@@ -292,15 +286,15 @@
     function stopStreaming() {
         isStreaming = false;
 
-        if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-            mediaRecorder.stop();
+        if (peerConnection) {
+            peerConnection.close();
+            peerConnection = null;
         }
-        mediaRecorder = null;
 
-        if (broadcastWs && broadcastWs.readyState === WebSocket.OPEN) {
-            broadcastWs.close();
+        if (whipResourceURL) {
+            fetch(whipResourceURL, { method: 'DELETE' }).catch(function () {});
+            whipResourceURL = null;
         }
-        broadcastWs = null;
 
         setStatus('Stopped', false);
         startBtn.disabled = false;

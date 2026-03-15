@@ -11,7 +11,6 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"path/filepath"
 	"strings"
 
 	"github.com/coder/websocket"
@@ -37,13 +36,14 @@ type Server struct {
 	ts           *tsnet.Server
 	lc           *local.Client
 	chat         *ChatHub
+	engine       *WebRTCEngine
 	stream       *StreamManager
 	broadcasters []string
 	tmpl         *template.Template
 }
 
 // NewServer creates a new Server and parses embedded templates.
-func NewServer(ts *tsnet.Server, lc *local.Client, chat *ChatHub, stream *StreamManager, broadcasters []string) *Server {
+func NewServer(ts *tsnet.Server, lc *local.Client, chat *ChatHub, engine *WebRTCEngine, stream *StreamManager, broadcasters []string) *Server {
 	tmpl, err := template.ParseFS(webFS, "web/templates/*.html")
 	if err != nil {
 		log.Fatalf("server: failed to parse templates: %v", err)
@@ -52,6 +52,7 @@ func NewServer(ts *tsnet.Server, lc *local.Client, chat *ChatHub, stream *Stream
 		ts:           ts,
 		lc:           lc,
 		chat:         chat,
+		engine:       engine,
 		stream:       stream,
 		broadcasters: broadcasters,
 		tmpl:         tmpl,
@@ -67,10 +68,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /broadcast", s.handleBroadcast)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
 	mux.HandleFunc("GET /ws/chat", s.handleChatWS)
-	mux.HandleFunc("GET /ws/broadcast", s.handleBroadcastWS)
 
-	// HLS file server with CORS headers.
-	mux.HandleFunc("GET /hls/", s.handleHLS)
+	// WHIP/WHEP signaling endpoints.
+	mux.HandleFunc("POST /whip", s.handleWHIP)
+	mux.HandleFunc("DELETE /whip/resource/{id}", s.handleWHIPDelete)
+	mux.HandleFunc("POST /whep", s.handleWHEP)
+	mux.HandleFunc("DELETE /whep/resource/{id}", s.handleWHEPDelete)
 
 	// Static file server from embedded FS.
 	staticFS, err := fs.Sub(webFS, "web/static")
@@ -106,10 +109,10 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	data := PageData{
 		User:         user,
 		Hostname:     s.hostname(),
-		IsLive:       s.stream.IsLive(),
-		Streamer:     s.stream.Streamer(),
+		IsLive:       s.engine.IsLive(),
+		Streamer:     s.engine.Streamer(),
 		CanBroadcast: s.canBroadcast(user),
-		Viewers:      s.stream.ViewerCount(),
+		Viewers:      s.engine.ViewerCount(),
 	}
 
 	if err := s.tmpl.ExecuteTemplate(w, "index.html", data); err != nil {
@@ -127,10 +130,10 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 	data := PageData{
 		User:         user,
 		Hostname:     s.hostname(),
-		IsLive:       s.stream.IsLive(),
-		Streamer:     s.stream.Streamer(),
+		IsLive:       s.engine.IsLive(),
+		Streamer:     s.engine.Streamer(),
 		CanBroadcast: s.canBroadcast(user),
-		Viewers:      s.stream.ViewerCount(),
+		Viewers:      s.engine.ViewerCount(),
 	}
 
 	if err := s.tmpl.ExecuteTemplate(w, "viewer.html", data); err != nil {
@@ -153,10 +156,10 @@ func (s *Server) handleBroadcast(w http.ResponseWriter, r *http.Request) {
 	data := PageData{
 		User:         user,
 		Hostname:     s.hostname(),
-		IsLive:       s.stream.IsLive(),
-		Streamer:     s.stream.Streamer(),
+		IsLive:       s.engine.IsLive(),
+		Streamer:     s.engine.Streamer(),
 		CanBroadcast: true,
-		Viewers:      s.stream.ViewerCount(),
+		Viewers:      s.engine.ViewerCount(),
 	}
 
 	if err := s.tmpl.ExecuteTemplate(w, "broadcast.html", data); err != nil {
@@ -171,9 +174,9 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Viewers  int32     `json:"viewers"`
 		Hostname string    `json:"hostname"`
 	}{
-		Live:     s.stream.IsLive(),
-		Streamer: s.stream.Streamer(),
-		Viewers:  s.stream.ViewerCount(),
+		Live:     s.engine.IsLive(),
+		Streamer: s.engine.Streamer(),
+		Viewers:  s.engine.ViewerCount(),
 		Hostname: s.hostname(),
 	}
 
@@ -181,23 +184,84 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(status)
 }
 
-func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
-	// CORS headers
-	w.Header().Set("Access-Control-Allow-Origin", "*")
-	w.Header().Set("Cache-Control", "no-cache")
-
-	// Set correct content type based on file extension.
-	name := filepath.Base(r.URL.Path)
-	switch {
-	case strings.HasSuffix(name, ".m3u8"):
-		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-	case strings.HasSuffix(name, ".ts"):
-		w.Header().Set("Content-Type", "video/mp2t")
+func (s *Server) handleWHIP(w http.ResponseWriter, r *http.Request) {
+	user, err := identifyRequest(r, s.lc)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
 	}
 
-	// Serve from HLS directory.
-	handler := http.StripPrefix("/hls/", http.FileServer(http.Dir(s.stream.HLSDir())))
-	handler.ServeHTTP(w, r)
+	if !s.canBroadcast(user) {
+		http.Error(w, "not authorized to broadcast", http.StatusForbidden)
+		return
+	}
+
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/sdp") {
+		http.Error(w, "Content-Type must be application/sdp", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return
+	}
+
+	answerSDP, resourceID, err := s.engine.HandleWHIP(string(body), user)
+	if err != nil {
+		log.Printf("server: WHIP error: %v", err)
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/sdp")
+	w.Header().Set("Location", "/whip/resource/"+resourceID)
+	w.WriteHeader(http.StatusCreated)
+	w.Write([]byte(answerSDP))
+}
+
+func (s *Server) handleWHIPDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.engine.DeleteSession(id)
+	s.engine.stopPublisher()
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) handleWHEP(w http.ResponseWriter, r *http.Request) {
+	_, err := identifyRequest(r, s.lc)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	if ct := r.Header.Get("Content-Type"); !strings.HasPrefix(ct, "application/sdp") {
+		http.Error(w, "Content-Type must be application/sdp", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		http.Error(w, "failed to read body", http.StatusBadRequest)
+		return
+	}
+
+	answerSDP, resourceID, err := s.engine.HandleWHEP(string(body))
+	if err != nil {
+		log.Printf("server: WHEP error: %v", err)
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/sdp")
+	w.Header().Set("Location", "/whep/resource/"+resourceID)
+	w.WriteHeader(http.StatusCreated)
+	w.Write([]byte(answerSDP))
+}
+
+func (s *Server) handleWHEPDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	s.engine.DeleteSession(id)
+	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
@@ -227,53 +291,6 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 	client.readPump(ctx)
 }
 
-func (s *Server) handleBroadcastWS(w http.ResponseWriter, r *http.Request) {
-	user, err := identifyRequest(r, s.lc)
-	if err != nil {
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-
-	if !s.canBroadcast(user) {
-		http.Error(w, "not authorized to broadcast", http.StatusForbidden)
-		return
-	}
-
-	conn, err := websocket.Accept(w, r, nil)
-	if err != nil {
-		log.Printf("server: websocket accept error: %v", err)
-		return
-	}
-	conn.SetReadLimit(10 << 20) // 10 MB
-
-	pr, pw := io.Pipe()
-
-	ctx := r.Context()
-
-	// Read binary WebSocket messages and write to pipe.
-	go func() {
-		defer pw.Close()
-		for {
-			_, data, err := conn.Read(ctx)
-			if err != nil {
-				if websocket.CloseStatus(err) != websocket.StatusNormalClosure {
-					log.Printf("server: broadcast ws read error: %v", err)
-				}
-				return
-			}
-			if _, err := pw.Write(data); err != nil {
-				return
-			}
-		}
-	}()
-
-	if err := s.stream.StartBrowserStream(ctx, pr, user); err != nil {
-		log.Printf("server: browser stream error: %v", err)
-	}
-
-	conn.Close(websocket.StatusNormalClosure, "stream ended")
-}
-
 // AcceptRTMP accepts incoming RTMP TCP connections from the listener.
 func (s *Server) AcceptRTMP(ctx context.Context, ln net.Listener) {
 	for {
@@ -301,7 +318,7 @@ func (s *Server) AcceptRTMP(ctx context.Context, ln net.Listener) {
 
 		log.Printf("server: RTMP connection from %s", user.LoginName)
 		go func() {
-			if err := s.stream.StartRTMPStream(ctx, conn, user); err != nil {
+			if err := s.stream.StartRTMPStream(ctx, conn, user, s.engine); err != nil {
 				log.Printf("server: rtmp stream error: %v", err)
 			}
 		}()

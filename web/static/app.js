@@ -1,4 +1,4 @@
-// tstream Viewer - HLS playback + Chat
+// tstream Viewer - WebRTC (WHEP) playback + Chat
 (function () {
     'use strict';
 
@@ -18,7 +18,8 @@
     var toastContainer = document.getElementById('toast-container');
 
     // ==================== State ====================
-    var hls = null;
+    var peerConnection = null;
+    var whepResourceURL = null;
     var isLive = false;
     var liveStartTime = null;
     var uptimeInterval = null;
@@ -77,63 +78,85 @@
         return 'color-' + (Math.abs(hash) % 8);
     }
 
-    // ==================== HLS Playback ====================
-    function initHLS() {
-        destroyHLS();
-
-        if (typeof Hls !== 'undefined' && Hls.isSupported()) {
-            hls = new Hls({
-                enableWorker: true,
-                lowLatencyMode: true,
-                liveSyncDurationCount: 1,
-                liveMaxLatencyDurationCount: 3,
-                liveDurationInfinity: true,
-                backBufferLength: 90,
-                startPosition: -1
-            });
-            hls.loadSource('/hls/stream.m3u8');
-            hls.attachMedia(video);
-            var seekedToLive = false;
-            hls.on(Hls.Events.LEVEL_LOADED, function (event, data) {
-                if (!seekedToLive && data.details.live && hls.liveSyncPosition) {
-                    video.currentTime = hls.liveSyncPosition;
-                    seekedToLive = true;
+    // ==================== WebRTC (WHEP) Playback ====================
+    function waitForICEGathering(pc) {
+        return new Promise(function (resolve) {
+            if (pc.iceGatheringState === 'complete') {
+                resolve();
+                return;
+            }
+            pc.addEventListener('icegatheringstatechange', function () {
+                if (pc.iceGatheringState === 'complete') {
+                    resolve();
                 }
             });
-            hls.on(Hls.Events.MANIFEST_PARSED, function () {
-                video.play().catch(function () {});
-            });
-            hls.on(Hls.Events.ERROR, function (event, data) {
-                if (data.fatal) {
-                    if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
-                        hls.startLoad();
-                    } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                        hls.recoverMediaError();
-                    } else {
-                        destroyHLS();
-                    }
-                }
-            });
-        } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
-            // Safari native HLS
-            video.src = '/hls/stream.m3u8';
-            video.addEventListener('loadedmetadata', function () {
-                // Safari live streams report Infinity duration; seekable gives the live edge.
-                if (video.seekable.length > 0) {
-                    video.currentTime = video.seekable.end(video.seekable.length - 1);
-                }
-                video.play().catch(function () {});
-            });
-        }
+        });
     }
 
-    function destroyHLS() {
-        if (hls) {
-            hls.destroy();
-            hls = null;
+    function initWHEP() {
+        destroyWHEP();
+
+        var pc = new RTCPeerConnection({});
+
+        pc.ontrack = function (event) {
+            video.srcObject = event.streams[0];
+            video.muted = true;
+            video.play().then(function () {
+                // Unmute after autoplay succeeds.
+                video.muted = false;
+            }).catch(function () {
+                // Browser blocked autoplay; stay muted so video still plays.
+                video.muted = true;
+                video.play().catch(function () {});
+            });
+        };
+
+        pc.onconnectionstatechange = function () {
+            if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+                destroyWHEP();
+            }
+        };
+
+        // Receive-only transceivers.
+        pc.addTransceiver('video', { direction: 'recvonly' });
+        pc.addTransceiver('audio', { direction: 'recvonly' });
+
+        pc.createOffer().then(function (offer) {
+            return pc.setLocalDescription(offer);
+        }).then(function () {
+            return waitForICEGathering(pc);
+        }).then(function () {
+            return fetch('/whep', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/sdp' },
+                body: pc.localDescription.sdp
+            });
+        }).then(function (response) {
+            if (response.status !== 201) {
+                throw new Error('WHEP failed: ' + response.status);
+            }
+            whepResourceURL = response.headers.get('Location');
+            return response.text();
+        }).then(function (answerSDP) {
+            return pc.setRemoteDescription({ type: 'answer', sdp: answerSDP });
+        }).catch(function (err) {
+            console.error('WHEP error:', err);
+            destroyWHEP();
+        });
+
+        peerConnection = pc;
+    }
+
+    function destroyWHEP() {
+        if (peerConnection) {
+            peerConnection.close();
+            peerConnection = null;
         }
-        video.removeAttribute('src');
-        video.load();
+        if (whepResourceURL) {
+            fetch(whepResourceURL, { method: 'DELETE' }).catch(function () {});
+            whepResourceURL = null;
+        }
+        video.srcObject = null;
     }
 
     // ==================== Stream Status ====================
@@ -148,7 +171,7 @@
 
             if (!wasLive) {
                 liveStartTime = Date.now();
-                initHLS();
+                initWHEP();
                 if (uptimeInterval) clearInterval(uptimeInterval);
                 uptimeInterval = setInterval(updateUptime, 1000);
                 showToast('Stream is live!', 'success');
@@ -162,7 +185,7 @@
             videoOverlay.style.display = 'none';
 
             if (wasLive) {
-                destroyHLS();
+                destroyWHEP();
                 liveStartTime = null;
                 if (uptimeInterval) {
                     clearInterval(uptimeInterval);

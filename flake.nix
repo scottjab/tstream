@@ -16,7 +16,7 @@
           pname = "tstream";
           version = "0.1.0";
           src = ./.;
-          vendorHash = "sha256-PwPLZ3EfehVX4nG/jqaF1PggmvZyvRQkDYIi5Sa6Lfk=";
+          vendorHash = "sha256-SyJOF1GeGCIOBcdUrnkpDES/6TxjIytlzJmEAlgODd8=";
 
           nativeBuildInputs = [ pkgs.makeWrapper ];
 
