@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -214,12 +215,15 @@ func (sm *StreamManager) StartBrowserStream(ctx context.Context, r io.Reader, us
 	ffCtx, ffCancel := context.WithCancel(ctx)
 	defer ffCancel()
 
-	cmd := exec.CommandContext(ffCtx, "ffmpeg",
+	encoder, encoderArgs := hwEncoder()
+
+	args := []string{
 		"-f", "webm",
 		"-i", "pipe:0",
-		"-c:v", "libx264",
-		"-preset", "veryfast",
-		"-tune", "zerolatency",
+	}
+	args = append(args, encoderArgs...)
+	args = append(args,
+		"-c:v", encoder,
 		"-c:a", "aac",
 		"-b:a", "128k",
 		"-f", "hls",
@@ -228,6 +232,8 @@ func (sm *StreamManager) StartBrowserStream(ctx context.Context, r io.Reader, us
 		"-hls_flags", "delete_segments+append_list",
 		outputPath,
 	)
+
+	cmd := exec.CommandContext(ffCtx, "ffmpeg", args...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 
@@ -272,6 +278,45 @@ func (sm *StreamManager) cleanHLS() {
 			os.Remove(filepath.Join(sm.hlsDir, e.Name()))
 		}
 	}
+}
+
+// hwEncoder probes ffmpeg for a hardware H.264 encoder and returns the encoder
+// name and any extra flags needed. Falls back to libx264 software encoding.
+func hwEncoder() (encoder string, extraArgs []string) {
+	// Preferred hardware encoders in order of priority.
+	candidates := []struct {
+		name string
+		args []string
+	}{
+		{"h264_vaapi", []string{"-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload"}},
+		{"h264_nvenc", nil},
+		{"h264_qsv", nil},
+	}
+
+	for _, c := range candidates {
+		cmd := exec.Command("ffmpeg", "-hide_banner", "-encoders")
+		out, err := cmd.Output()
+		if err != nil {
+			break
+		}
+		if strings.Contains(string(out), c.name) {
+			// Verify the encoder actually initialises (e.g. driver present).
+			probe := exec.Command("ffmpeg",
+				"-hide_banner", "-loglevel", "error",
+				"-f", "lavfi", "-i", "nullsrc=s=64x64:d=0.1",
+			)
+			probeArgs := append([]string{}, c.args...)
+			probeArgs = append(probeArgs, "-c:v", c.name, "-frames:v", "1", "-f", "null", "-")
+			probe.Args = append(probe.Args, probeArgs...)
+			if probe.Run() == nil {
+				log.Printf("stream: using hardware encoder %s", c.name)
+				return c.name, c.args
+			}
+		}
+	}
+
+	log.Printf("stream: no hardware encoder found, using libx264")
+	return "libx264", []string{"-preset", "veryfast", "-tune", "zerolatency"}
 }
 
 // findFreePort finds an available TCP port by listening on :0.

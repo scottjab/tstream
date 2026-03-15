@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"html/template"
 	"io"
 	"io/fs"
@@ -65,11 +66,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /watch", s.handleWatch)
 	mux.HandleFunc("GET /broadcast", s.handleBroadcast)
 	mux.HandleFunc("GET /api/status", s.handleStatus)
-	mux.HandleFunc("/ws/chat", s.handleChatWS)
-	mux.HandleFunc("/ws/broadcast", s.handleBroadcastWS)
+	mux.HandleFunc("GET /ws/chat", s.handleChatWS)
+	mux.HandleFunc("GET /ws/broadcast", s.handleBroadcastWS)
 
 	// HLS file server with CORS headers.
-	mux.HandleFunc("/hls/", s.handleHLS)
+	mux.HandleFunc("GET /hls/", s.handleHLS)
 
 	// Static file server from embedded FS.
 	staticFS, err := fs.Sub(webFS, "web/static")
@@ -278,7 +279,7 @@ func (s *Server) AcceptRTMP(ctx context.Context, ln net.Listener) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
 			log.Printf("server: rtmp accept error: %v", err)

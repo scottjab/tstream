@@ -85,10 +85,21 @@
             hls = new Hls({
                 enableWorker: true,
                 lowLatencyMode: true,
-                backBufferLength: 90
+                liveSyncDurationCount: 1,
+                liveMaxLatencyDurationCount: 3,
+                liveDurationInfinity: true,
+                backBufferLength: 90,
+                startPosition: -1
             });
             hls.loadSource('/hls/stream.m3u8');
             hls.attachMedia(video);
+            var seekedToLive = false;
+            hls.on(Hls.Events.LEVEL_LOADED, function (event, data) {
+                if (!seekedToLive && data.details.live && hls.liveSyncPosition) {
+                    video.currentTime = hls.liveSyncPosition;
+                    seekedToLive = true;
+                }
+            });
             hls.on(Hls.Events.MANIFEST_PARSED, function () {
                 video.play().catch(function () {});
             });
@@ -107,6 +118,10 @@
             // Safari native HLS
             video.src = '/hls/stream.m3u8';
             video.addEventListener('loadedmetadata', function () {
+                // Safari live streams report Infinity duration; seekable gives the live edge.
+                if (video.seekable.length > 0) {
+                    video.currentTime = video.seekable.end(video.seekable.length - 1);
+                }
                 video.play().catch(function () {});
             });
         }

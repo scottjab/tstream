@@ -12,11 +12,11 @@
         pkgs = nixpkgs.legacyPackages.${system};
       in
       {
-        packages.default = pkgs.buildGoModule {
+        packages.default = (pkgs.buildGoModule.override { go = pkgs.go_1_26; }) {
           pname = "tstream";
           version = "0.1.0";
           src = ./.;
-          vendorHash = null;
+          vendorHash = "sha256-PwPLZ3EfehVX4nG/jqaF1PggmvZyvRQkDYIi5Sa6Lfk=";
 
           nativeBuildInputs = [ pkgs.makeWrapper ];
 
@@ -33,7 +33,7 @@
 
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [
-            go
+            go_1_26
             gopls
             gotools
             ffmpeg
