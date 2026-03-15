@@ -1,0 +1,9 @@
+# Binary
+tstream
+
+# IDE
+.idea/
+.vscode/
+
+# Nix
+result

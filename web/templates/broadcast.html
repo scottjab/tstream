@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Broadcast dashboard - tstream">
+    <title>Broadcast - tstream</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-left">
+            <div class="logo">
+                <a href="/"><span class="logo-icon">&#9655;</span> tstream</a>
+            </div>
+            <nav>
+                <a href="/watch">Watch</a>
+                <a href="/broadcast" class="active">Broadcast</a>
+            </nav>
+        </div>
+        <div class="user-info">
+            <span class="username">{{.User.DisplayName}}</span>
+            {{if .User.ProfilePicURL}}<img src="{{.User.ProfilePicURL}}" alt="{{.User.DisplayName}}" class="avatar">{{end}}
+        </div>
+    </header>
+
+    <main class="broadcast-layout">
+        <section class="broadcast-left">
+            <div class="card">
+                <div class="card-header">
+                    <h3>Broadcast Preview</h3>
+                    <span id="broadcast-status">Ready</span>
+                </div>
+
+                <div class="preview-container">
+                    <video id="preview" autoplay muted playsinline class="mirror"></video>
+                </div>
+
+                <div class="mt-1">
+                    <div class="source-toggle mb-1">
+                        <button type="button" class="btn active" id="source-camera">&#127909; Camera</button>
+                        <button type="button" class="btn" id="source-screen">&#128187; Screen</button>
+                    </div>
+
+                    <div class="device-selectors mb-1" id="device-selectors">
+                        <label>
+                            Camera
+                            <select id="camera-select">
+                                <option value="">Select camera...</option>
+                            </select>
+                        </label>
+                        <label>
+                            Microphone
+                            <select id="mic-select">
+                                <option value="">Select microphone...</option>
+                            </select>
+                        </label>
+                    </div>
+
+                    <div class="broadcast-actions">
+                        <button id="start-btn" class="btn btn-success">&#9654; Start Streaming</button>
+                        <button id="stop-btn" class="btn btn-danger" disabled>&#9632; Stop Streaming</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <aside class="broadcast-right">
+            <div class="card rtmp-card">
+                <div class="card-header">
+                    <h3>OBS / RTMP Setup</h3>
+                </div>
+
+                <div class="rtmp-field">
+                    <span class="field-label">Server URL</span>
+                    <div class="field-value">
+                        <code id="rtmp-url">rtmp://{{.Hostname}}:1935/live</code>
+                        <button type="button" class="btn btn-sm btn-icon" id="copy-url" title="Copy URL">&#128203;</button>
+                    </div>
+                </div>
+
+                <div class="rtmp-field">
+                    <span class="field-label">Stream Key</span>
+                    <div class="field-value">
+                        <code id="rtmp-key"><span class="key-hidden" id="key-hidden">&#8226;&#8226;&#8226;&#8226;&#8226;&#8226;</span><span class="hidden" id="key-visible">stream</span></code>
+                        <button type="button" class="btn btn-sm btn-icon" id="toggle-key" title="Show/Hide key">&#128065;</button>
+                        <button type="button" class="btn btn-sm btn-icon" id="copy-key" title="Copy key">&#128203;</button>
+                    </div>
+                </div>
+
+                <div class="rtmp-instructions">
+                    <ol>
+                        <li>Open OBS and go to Settings &rarr; Stream</li>
+                        <li>Set Service to <strong>Custom</strong></li>
+                        <li>Paste the Server URL and Stream Key above</li>
+                        <li>Click Start Streaming in OBS</li>
+                    </ol>
+                </div>
+            </div>
+
+            <div class="chat-container">
+                <div class="chat-header">
+                    <span>Stream Chat</span>
+                    <span class="viewer-badge">
+                        &#128100; <span id="chat-user-count">0</span>
+                    </span>
+                </div>
+
+                <div id="chat-messages"></div>
+
+                <form id="chat-form" autocomplete="off">
+                    <input type="text" id="chat-input" placeholder="Send a message..." maxlength="500" autocomplete="off">
+                    <button type="submit">Chat</button>
+                </form>
+            </div>
+        </aside>
+    </main>
+
+    <div class="toast-container" id="toast-container"></div>
+
+    <script src="/static/broadcast.js"></script>
+</body>
+</html>

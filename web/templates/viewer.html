@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Watch live stream on tstream">
+    <title>Watch - tstream</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-left">
+            <div class="logo">
+                <a href="/"><span class="logo-icon">&#9655;</span> tstream</a>
+            </div>
+            <nav>
+                <a href="/watch" class="active">Watch</a>
+                {{if .CanBroadcast}}<a href="/broadcast">Broadcast</a>{{end}}
+            </nav>
+        </div>
+        <div class="user-info">
+            <span class="username">{{.User.DisplayName}}</span>
+            {{if .User.ProfilePicURL}}<img src="{{.User.ProfilePicURL}}" alt="{{.User.DisplayName}}" class="avatar">{{end}}
+        </div>
+    </header>
+
+    <main class="viewer-layout">
+        <section class="video-section">
+            <div class="video-container">
+                <video id="video" controls autoplay playsinline></video>
+
+                <div class="video-overlay" id="video-overlay">
+                    <div class="overlay-left">
+                        <span class="live-badge" id="live-badge">LIVE</span>
+                    </div>
+                    <div class="overlay-right">
+                        <span class="overlay-viewers" id="overlay-viewers">
+                            &#128065; <span id="overlay-viewer-count">0</span>
+                        </span>
+                    </div>
+                </div>
+
+                <div class="offline-overlay" id="offline-overlay" {{if .IsLive}}style="display:none"{{end}}>
+                    <div class="offline-icon">&#128250;</div>
+                    <p>Stream is offline</p>
+                    <p class="text-muted mt-1" style="font-size:0.85rem">Waiting for the stream to start...</p>
+                </div>
+            </div>
+
+            <div class="stream-info-bar" id="stream-info-bar">
+                <div class="streamer-info">
+                    {{if .IsLive}}
+                        <span class="streamer-name" id="streamer-name">{{.Streamer.DisplayName}}</span>
+                    {{else}}
+                        <span class="streamer-name" id="streamer-name">--</span>
+                    {{end}}
+                </div>
+                <div class="stream-meta">
+                    <span class="stream-meta-item">
+                        &#128065; <span id="viewer-count">{{.Viewers}}</span>
+                    </span>
+                    <span class="stream-meta-item" id="uptime-display">
+                        &#9201; <span id="uptime">00:00</span>
+                    </span>
+                </div>
+            </div>
+        </section>
+
+        <aside class="chat-container">
+            <div class="chat-header">
+                <span>Stream Chat</span>
+                <span class="viewer-badge">
+                    &#128100; <span id="chat-user-count">0</span>
+                </span>
+            </div>
+
+            <div id="chat-messages"></div>
+
+            <form id="chat-form" autocomplete="off">
+                <input type="text" id="chat-input" placeholder="Send a message..." maxlength="500" autocomplete="off">
+                <button type="submit">Chat</button>
+            </form>
+        </aside>
+    </main>
+
+    <div class="toast-container" id="toast-container"></div>
+
+    <script src="https://cdn.jsdelivr.net/npm/hls.js@latest"></script>
+    <script src="/static/app.js"></script>
+</body>
+</html>

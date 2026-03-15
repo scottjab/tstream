@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="tstream - Live streaming on your Tailscale network">
+    <title>tstream - {{.Hostname}}</title>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+    <header>
+        <div class="header-left">
+            <div class="logo">
+                <a href="/"><span class="logo-icon">&#9655;</span> tstream</a>
+            </div>
+            <nav>
+                <a href="/watch">Watch</a>
+                {{if .CanBroadcast}}<a href="/broadcast">Broadcast</a>{{end}}
+            </nav>
+        </div>
+        <div class="user-info">
+            <span class="username">{{.User.DisplayName}}</span>
+            {{if .User.ProfilePicURL}}<img src="{{.User.ProfilePicURL}}" alt="{{.User.DisplayName}}" class="avatar">{{end}}
+        </div>
+    </header>
+
+    <main class="landing">
+        <div class="hero">
+            {{if .IsLive}}
+                <div class="hero-live">
+                    <span class="live-badge">LIVE</span>
+                    <h1 class="hero-title">{{.Streamer.DisplayName}} is streaming</h1>
+                    <p class="viewer-count">{{.Viewers}} viewer{{if ne .Viewers 1}}s{{end}} watching</p>
+                    <div class="hero-actions">
+                        <a href="/watch" class="btn btn-primary btn-lg">Watch Now</a>
+                    </div>
+                </div>
+            {{else}}
+                <div class="hero-offline">
+                    <h1 class="hero-title">No one is streaming</h1>
+                    <p class="hero-subtitle">When someone on your tailnet starts streaming, you can watch it right here.</p>
+                </div>
+            {{end}}
+        </div>
+
+        {{if .CanBroadcast}}
+        <div class="card broadcast-card">
+            <h3>Start Broadcasting</h3>
+            <p>Share your screen or camera with others on your tailnet. Use your browser or connect with OBS.</p>
+            <a href="/broadcast" class="btn btn-outline">Go to Broadcast Dashboard</a>
+        </div>
+        {{end}}
+    </main>
+
+    <footer>
+        Powered by <a href="https://tailscale.com" target="_blank" rel="noopener">Tailscale</a>
+    </footer>
+</body>
+</html>
