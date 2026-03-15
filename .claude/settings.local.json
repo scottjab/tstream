@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go mod:*)",
+      "Bash(go build:*)",
+      "Bash(go version:*)",
+      "Bash(go test:*)",
+      "Bash(go doc:*)",
+      "Bash(git commit:*)",
+      "Bash(nix flake:*)",
+      "Bash(nix run:*)",
+      "Bash(nix build:*)",
+      "Bash(git add:*)",
+      "Bash(grep -B 5 -A 30 \"func codecParametersFuzzySearch\" ~/code/go/pkg/mod/github.com/pion/webrtc/v4@v4.2.9/*.go)",
+      "mcp__plugin_context-mode_context-mode__execute",
+      "mcp__plugin_context-mode_context-mode__search",
+      "Bash(nix hash:*)"
+    ]
+  }
+}

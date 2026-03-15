@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -10,11 +11,13 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/intervalpli"
-	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
+	"github.com/pion/webrtc/v4/pkg/media"
+	"github.com/pion/webrtc/v4/pkg/media/h264reader"
 )
 
 // WebRTCEngine is a simple SFU that receives one publisher and fans out to
@@ -32,7 +35,7 @@ type WebRTCEngine struct {
 	transcodeCancel context.CancelFunc
 
 	// Local tracks that viewers subscribe to.
-	videoTrack *webrtc.TrackLocalStaticRTP
+	videoTrack webrtc.TrackLocal
 	audioTrack *webrtc.TrackLocalStaticRTP
 
 	viewers map[string]*webrtc.PeerConnection
@@ -302,9 +305,32 @@ func (e *WebRTCEngine) HandleWHEP(offerSDP string) (answerSDP string, resourceID
 	}
 
 	if videoTrack != nil {
-		if _, err := pc.AddTrack(videoTrack); err != nil {
+		sender, err := pc.AddTrack(videoTrack)
+		if err != nil {
 			pc.Close()
 			return "", "", fmt.Errorf("add video track: %w", err)
+		}
+		// Restrict the video transceiver to only the track's codec so the SDP
+		// answer contains a single video codec and Pion binds the correct PT.
+		var codec webrtc.RTPCodecCapability
+		switch t := videoTrack.(type) {
+		case *webrtc.TrackLocalStaticRTP:
+			codec = t.Codec()
+		case *webrtc.TrackLocalStaticSample:
+			codec = t.Codec()
+		}
+		if codec.MimeType != "" {
+			for _, tr := range pc.GetTransceivers() {
+				if tr.Sender() == sender {
+					if err := tr.SetCodecPreferences([]webrtc.RTPCodecParameters{{
+						RTPCodecCapability: codec,
+						PayloadType:        0,
+					}}); err != nil {
+						log.Printf("webrtc: SetCodecPreferences: %v", err)
+					}
+					break
+				}
+			}
 		}
 	}
 	if audioTrack != nil {
@@ -348,7 +374,9 @@ func (e *WebRTCEngine) HandleWHEP(offerSDP string) (answerSDP string, resourceID
 	e.mu.Unlock()
 
 	e.viewerCount.Add(1)
-	return pc.LocalDescription().SDP, resourceID, nil
+	sdp := pc.LocalDescription().SDP
+	log.Printf("webrtc: WHEP answer SDP:\n%s", sdp)
+	return sdp, resourceID, nil
 }
 
 // DeleteSession tears down a WHIP or WHEP session by resource ID.
@@ -376,20 +404,21 @@ func (e *WebRTCEngine) removeViewer(resourceID string) {
 }
 
 // startVideoTranscode transcodes a VP8/VP9 video track to H264 via ffmpeg.
+// It pipes raw H264 Annex-B from ffmpeg's stdout and uses TrackLocalStaticSample
+// so that Pion handles all RTP packetization (correct timestamps, marker bits,
+// header extensions) — ffmpeg's own RTP output is subtly incompatible with
+// what WebRTC browsers expect.
 func (e *WebRTCEngine) startVideoTranscode(remoteTrack *webrtc.TrackRemote, user *UserInfo) {
+	// Find a free port for ffmpeg's RTP input.
 	inPort, err := findFreePort()
 	if err != nil {
 		log.Printf("webrtc: transcode: find input port: %v", err)
 		return
 	}
-	outPort, err := findFreePort()
-	if err != nil {
-		log.Printf("webrtc: transcode: find output port: %v", err)
-		return
-	}
 
-	// Create the H264 output track for viewers.
-	h264Track, err := webrtc.NewTrackLocalStaticRTP(
+	// Create the H264 output track as a Sample track — Pion will handle
+	// all RTP packetization including FU-A fragmentation and timestamp mapping.
+	h264Track, err := webrtc.NewTrackLocalStaticSample(
 		webrtc.RTPCodecCapability{
 			MimeType:    webrtc.MimeTypeH264,
 			ClockRate:   90000,
@@ -448,34 +477,36 @@ func (e *WebRTCEngine) startVideoTranscode(remoteTrack *webrtc.TrackRemote, user
 	ffArgs := []string{
 		"-fflags", "nobuffer",
 		"-flags", "low_delay",
-		"-probesize", "32",
-		"-analyzeduration", "0",
+		"-probesize", "5000000",
+		"-analyzeduration", "5000000",
 		"-protocol_whitelist", "file,rtp,udp",
-		"-use_wallclock_as_timestamps", "1",
+		"-threads", "4",
 		"-i", sdpPath,
 	}
 	ffArgs = append(ffArgs, hw.args...)
 	ffArgs = append(ffArgs,
 		"-vf", hw.vf,
-		"-fps_mode", "cfr",
-		"-r", "30",
 		"-c:v", hw.encoder,
 		"-b:v", "6M",
 		"-maxrate", "8M",
 		"-bufsize", "12M",
-		"-g", "15",
+		"-g", "60",
+		"-fps_mode", "cfr",
+		"-r", "30",
 		"-an",
-		"-f", "rtp",
-		fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", outPort),
+		// Output raw H264 Annex-B to stdout instead of RTP.
+		// Pion's h264reader + WriteSample handles RTP packetization.
+		"-f", "h264",
+		"pipe:1",
 	)
 
 	cmd := exec.CommandContext(ctx, "ffmpeg", ffArgs...)
 	cmd.Stderr = os.Stderr
 
-	// Start UDP listener for ffmpeg's H264 RTP output BEFORE starting ffmpeg.
-	outUDP, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", outPort))
+	// Get ffmpeg's stdout pipe for reading raw H264.
+	h264Pipe, err := cmd.StdoutPipe()
 	if err != nil {
-		log.Printf("webrtc: transcode: listen output: %v", err)
+		log.Printf("webrtc: transcode: stdout pipe: %v", err)
 		os.Remove(sdpPath)
 		cancel()
 		return
@@ -483,45 +514,85 @@ func (e *WebRTCEngine) startVideoTranscode(remoteTrack *webrtc.TrackRemote, user
 
 	if err := cmd.Start(); err != nil {
 		log.Printf("webrtc: transcode: start ffmpeg: %v", err)
-		outUDP.Close()
 		os.Remove(sdpPath)
 		cancel()
 		return
 	}
 
-	log.Printf("webrtc: transcoding %s -> H264 via %s (in :%d, out :%d, pt %d)", codecName, hw.encoder, inPort, outPort, codec.PayloadType)
+	log.Printf("webrtc: transcoding %s -> H264 via %s (in :%d, pipe output)", codecName, hw.encoder, inPort)
+	log.Printf("webrtc: ffmpeg args: %v", ffArgs)
 
-	// Goroutine: read H264 RTP from ffmpeg output and write to the local track.
+	// Goroutine: read H264 NAL units from ffmpeg's stdout, accumulate them
+	// into complete access units (frames), and write each frame as one sample.
+	// Without this grouping, each NAL gets a different RTP timestamp and the
+	// decoder sees far fewer "frames" than expected.
 	go func() {
-		defer outUDP.Close()
-		buf := make([]byte, 1500)
-		var pktCount int64
+		reader, err := h264reader.NewReader(h264Pipe)
+		if err != nil {
+			log.Printf("webrtc: transcode: create h264reader: %v", err)
+			return
+		}
+		const frameDuration = time.Second / 30
+		annexBPrefix := []byte{0x00, 0x00, 0x00, 0x01}
+		var frameBuf []byte
+		var frameCount int64
+		var nalCount int64
+		var hasVCL bool // whether frameBuf contains a VCL (slice) NAL
+
+		flushFrame := func() {
+			if len(frameBuf) == 0 {
+				return
+			}
+			frameCount++
+			if frameCount <= 5 {
+				log.Printf("webrtc: transcode: frame#%d size=%d", frameCount, len(frameBuf))
+			} else if frameCount%500 == 0 {
+				log.Printf("webrtc: transcode: forwarded %d frames (%d NALs)", frameCount, nalCount)
+			}
+			if err := h264Track.WriteSample(media.Sample{
+				Data:     frameBuf,
+				Duration: frameDuration,
+			}); err != nil {
+				log.Printf("webrtc: transcode: WriteSample error at frame %d: %v", frameCount, err)
+			}
+			frameBuf = nil
+			hasVCL = false
+		}
+
 		for {
-			n, _, err := outUDP.ReadFrom(buf)
+			nal, err := reader.NextNAL()
 			if err != nil {
-				log.Printf("webrtc: transcode: output read ended after %d packets: %v", pktCount, err)
+				flushFrame()
+				if err != io.EOF {
+					log.Printf("webrtc: transcode: h264reader ended after %d NALs: %v", nalCount, err)
+				}
 				return
 			}
-			pkt := &rtp.Packet{}
-			if err := pkt.Unmarshal(buf[:n]); err != nil {
-				continue
+			nalCount++
+
+			nalType := nal.UnitType
+			// VCL NAL types (1-5) contain actual video slices.
+			// A new VCL NAL when we already have one means a new frame.
+			isVCL := nalType >= h264reader.NalUnitTypeCodedSliceNonIdr &&
+				nalType <= h264reader.NalUnitTypeCodedSliceIdr
+			// AUD or SPS also mark access unit boundaries.
+			isAUBoundary := nalType == h264reader.NalUnitTypeAUD ||
+				nalType == h264reader.NalUnitTypeSPS
+
+			if ((isVCL && hasVCL) || isAUBoundary) && len(frameBuf) > 0 {
+				flushFrame()
 			}
-			pktCount++
-			if pktCount == 1 {
-				log.Printf("webrtc: transcode: first H264 RTP packet received (pt=%d, ssrc=%d)", pkt.PayloadType, pkt.SSRC)
-			} else if pktCount%500 == 0 {
-				log.Printf("webrtc: transcode: forwarded %d H264 packets", pktCount)
+			if isVCL {
+				hasVCL = true
 			}
-			if err := h264Track.WriteRTP(pkt); err != nil {
-				log.Printf("webrtc: transcode: WriteRTP error after %d packets: %v", pktCount, err)
-				return
-			}
+
+			// Append this NAL with Annex-B start code prefix.
+			frameBuf = append(frameBuf, annexBPrefix...)
+			frameBuf = append(frameBuf, nal.Data...)
 		}
 	}()
 
 	// Goroutine: read from the remote WebRTC track and send as RTP to ffmpeg's input.
-	// Use an unconnected UDP socket with WriteTo so packets sent before ffmpeg is
-	// listening are silently dropped instead of causing ECONNREFUSED.
 	go func() {
 		defer cancel()
 		defer os.Remove(sdpPath)

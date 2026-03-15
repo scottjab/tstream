@@ -50,7 +50,11 @@ func (sm *StreamManager) StartRTMPStream(ctx context.Context, conn net.Conn, use
 
 	// Create local tracks for the WebRTC engine.
 	videoTrack, err := webrtc.NewTrackLocalStaticRTP(
-		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeH264, ClockRate: 90000},
+		webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeH264,
+			ClockRate:   90000,
+			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		},
 		"video", "tstream-rtmp",
 	)
 	if err != nil {

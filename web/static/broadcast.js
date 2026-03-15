@@ -171,7 +171,10 @@
                     showToast('Camera access error: ' + err.message, 'error');
                 });
         } else {
-            navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+            navigator.mediaDevices.getDisplayMedia({
+                video: { width: { max: 1920 }, height: { max: 1080 }, frameRate: { ideal: 30 } },
+                audio: true
+            })
                 .then(function (stream) {
                     mediaStream = stream;
                     preview.srcObject = stream;

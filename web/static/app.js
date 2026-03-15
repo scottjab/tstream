@@ -127,6 +127,34 @@
 
         pc.onconnectionstatechange = function () {
             console.log('tstream: viewer connection state:', pc.connectionState);
+            if (pc.connectionState === 'connected') {
+                // Log WebRTC stats every 3 seconds to debug data flow.
+                var statsInterval = setInterval(function () {
+                    if (!peerConnection || peerConnection.connectionState !== 'connected') {
+                        clearInterval(statsInterval);
+                        return;
+                    }
+                    peerConnection.getStats().then(function (stats) {
+                        stats.forEach(function (report) {
+                            if (report.type === 'inbound-rtp' && report.kind === 'video') {
+                                console.log('tstream: video stats: bytesReceived=' + report.bytesReceived +
+                                    ' packetsReceived=' + report.packetsReceived +
+                                    ' framesDecoded=' + report.framesDecoded +
+                                    ' framesDropped=' + report.framesDropped +
+                                    ' codecId=' + report.codecId +
+                                    ' mimeType=' + report.mimeType +
+                                    ' decoderImplementation=' + report.decoderImplementation);
+                            }
+                            if (report.type === 'codec') {
+                                console.log('tstream: codec stats: id=' + report.id +
+                                    ' mimeType=' + report.mimeType +
+                                    ' payloadType=' + report.payloadType +
+                                    ' sdpFmtpLine=' + report.sdpFmtpLine);
+                            }
+                        });
+                    });
+                }, 3000);
+            }
             if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
                 destroyWHEP();
             }
@@ -162,6 +190,7 @@
             whepResourceURL = response.headers.get('Location');
             return response.text();
         }).then(function (answerSDP) {
+            console.log('tstream: WHEP answer SDP:\n' + answerSDP);
             return pc.setRemoteDescription({ type: 'answer', sdp: answerSDP });
         }).catch(function (err) {
             console.error('WHEP error:', err);
