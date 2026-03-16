@@ -738,9 +738,9 @@ func (e *Engine) readViewerRTCP(viewerID string, sender *webrtc.RTPSender) {
 // layerForBitrate maps an estimated bitrate to a simulcast RID.
 func layerForBitrate(bps float32) string {
 	switch {
-	case bps > 2_500_000:
+	case bps > 10_000_000:
 		return "h"
-	case bps > 1_000_000:
+	case bps > 4_000_000:
 		return "m"
 	default:
 		return "l"

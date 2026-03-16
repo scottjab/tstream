@@ -369,9 +369,9 @@
                 pc.addTransceiver(track, {
                     streams: [broadcastStream],
                     sendEncodings: [
-                        { rid: 'h', maxBitrate: 3000000 },
-                        { rid: 'm', maxBitrate: 1000000, scaleResolutionDownBy: 2 },
-                        { rid: 'l', maxBitrate: 500000, scaleResolutionDownBy: 4 }
+                        { rid: 'h', maxBitrate: 15000000 },
+                        { rid: 'm', maxBitrate: 6000000, scaleResolutionDownBy: 1.5 },
+                        { rid: 'l', maxBitrate: 2500000, scaleResolutionDownBy: 2.25 }
                     ]
                 });
             } else {
