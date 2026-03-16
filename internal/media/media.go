@@ -7,6 +7,13 @@ import (
 	"strings"
 )
 
+// Video bitrate constants used by both transcode and RTMP paths.
+const (
+	VideoBitrate    = "10M"
+	VideoMaxRate    = "14M"
+	VideoBufSize    = "20M"
+)
+
 // HwEncoderResult holds the encoder name, extra args, and video filter for scaling.
 type HwEncoderResult struct {
 	Encoder string
