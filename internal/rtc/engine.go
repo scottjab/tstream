@@ -252,8 +252,9 @@ func (e *Engine) HandleWHIP(offerSDP string, user *auth.UserInfo) (answerSDP str
 			}
 			e.mu.Lock()
 			e.audioTrack = localTrack
-			e.live = true
-			e.streamer = user
+			// Don't set e.live here — let the video track handler do it.
+			// Setting live before the video track is ready causes a race
+			// where viewers connect via WHEP and get audio but no video.
 			e.mu.Unlock()
 
 			buf := make([]byte, 1500)

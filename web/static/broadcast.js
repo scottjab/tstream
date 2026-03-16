@@ -368,19 +368,40 @@
         // H264 codec preferences here — the server transcodes only for RTMP.
         broadcastStream.getTracks().forEach(function (track) {
             if (track.kind === 'video') {
-                var transceiver = pc.addTransceiver(track, {
-                    streams: [broadcastStream],
-                    sendEncodings: [
-                        { rid: 'h', maxBitrate: 15000000 },
-                        { rid: 'm', maxBitrate: 6000000, scaleResolutionDownBy: 1.5 },
-                        { rid: 'l', maxBitrate: 2500000, scaleResolutionDownBy: 2.25 }
-                    ]
-                });
-                // Tell the browser to maintain resolution under congestion
-                // rather than downscaling, and to ramp up bitrate aggressively.
-                var params = transceiver.sender.getParameters();
-                params.degradationPreference = 'maintain-resolution';
-                transceiver.sender.setParameters(params);
+                if (sourceMode === 'screen') {
+                    // Screen share: use simulcast (VP8) so the SFU can offer
+                    // multiple quality layers to viewers.
+                    var transceiver = pc.addTransceiver(track, {
+                        streams: [broadcastStream],
+                        sendEncodings: [
+                            { rid: 'h', maxBitrate: 15000000 },
+                            { rid: 'm', maxBitrate: 6000000, scaleResolutionDownBy: 1.5 },
+                            { rid: 'l', maxBitrate: 2500000, scaleResolutionDownBy: 2.25 }
+                        ]
+                    });
+                    var params = transceiver.sender.getParameters();
+                    params.degradationPreference = 'maintain-resolution';
+                    transceiver.sender.setParameters(params);
+                } else {
+                    // Camera: send a single H264 track so the server can
+                    // forward it directly without transcoding.
+                    var transceiver = pc.addTransceiver(track, {
+                        streams: [broadcastStream],
+                        sendEncodings: [{ maxBitrate: 15000000 }]
+                    });
+                    // Prefer H264 so the browser encodes it natively.
+                    var codecs = RTCRtpSender.getCapabilities('video').codecs;
+                    var h264Codecs = codecs.filter(function (c) {
+                        return c.mimeType === 'video/H264';
+                    });
+                    if (h264Codecs.length > 0) {
+                        // Put H264 first, then the rest as fallback.
+                        var otherCodecs = codecs.filter(function (c) {
+                            return c.mimeType !== 'video/H264';
+                        });
+                        transceiver.setCodecPreferences(h264Codecs.concat(otherCodecs));
+                    }
+                }
             } else {
                 pc.addTrack(track, broadcastStream);
             }
