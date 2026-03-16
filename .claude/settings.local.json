@@ -17,7 +17,11 @@
       "Bash(nix hash:*)",
       "mcp__plugin_context-mode_context-mode__execute_file",
       "Bash(wc -l /home/scottjab/code/go/src/github.com/scottjab/tstream/*.go)",
-      "Bash(grep -n \"^func\\\\|^type\" /home/scottjab/code/go/src/github.com/scottjab/tstream/*.go | grep -v \"test.go\")"
+      "Bash(grep -n \"^func\\\\|^type\" /home/scottjab/code/go/src/github.com/scottjab/tstream/*.go | grep -v \"test.go\")",
+      "WebSearch",
+      "mcp__plugin_context-mode_context-mode__fetch_and_index",
+      "mcp__plugin_context-mode_context-mode__batch_execute",
+      "Bash(nix develop:*)"
     ]
   }
 }
