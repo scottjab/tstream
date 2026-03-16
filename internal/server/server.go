@@ -21,6 +21,7 @@ import (
 
 	"github.com/scottjab/tstream/internal/auth"
 	"github.com/scottjab/tstream/internal/chat"
+	"github.com/scottjab/tstream/internal/media"
 	"github.com/scottjab/tstream/internal/rtc"
 	"github.com/scottjab/tstream/internal/stream"
 )
@@ -84,6 +85,8 @@ func (s *Server) Handler(webFS embed.FS) http.Handler {
 	mux.HandleFunc("GET /ws/chat", s.handleChatWS)
 
 	mux.HandleFunc("POST /api/title", s.handleSetTitle)
+	mux.HandleFunc("GET /api/quality", s.handleGetQuality)
+	mux.HandleFunc("POST /api/quality", s.handleSetQuality)
 
 	mux.HandleFunc("POST /whip", s.handleWHIP)
 	mux.HandleFunc("DELETE /whip/resource/{id}", s.handleWHIPDelete)
@@ -189,12 +192,14 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		Viewers  int32          `json:"viewers"`
 		Hostname string         `json:"hostname"`
 		Title    string         `json:"title"`
+		Quality  string         `json:"quality"`
 	}{
 		Live:     s.engine.IsLive(),
 		Streamer: s.engine.Streamer(),
 		Viewers:  s.engine.ViewerCount(),
 		Hostname: s.hostname(),
 		Title:    s.engine.Title(),
+		Quality:  s.engine.Quality(),
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -222,6 +227,49 @@ func (s *Server) handleSetTitle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.engine.SetTitle(req.Title)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (s *Server) handleGetQuality(w http.ResponseWriter, r *http.Request) {
+	resp := struct {
+		Current string                    `json:"current"`
+		Presets map[string]media.QualityPreset `json:"presets"`
+		Order   []string                  `json:"order"`
+	}{
+		Current: s.engine.Quality(),
+		Presets: media.Presets,
+		Order:   media.PresetNames(),
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(resp)
+}
+
+func (s *Server) handleSetQuality(w http.ResponseWriter, r *http.Request) {
+	user, err := auth.IdentifyRequest(r, s.lc)
+	if err != nil {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
+	}
+
+	if !s.canBroadcast(user) {
+		http.Error(w, "not authorized", http.StatusForbidden)
+		return
+	}
+
+	var req struct {
+		Quality string `json:"quality"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return
+	}
+
+	if !s.engine.SetQuality(req.Quality) {
+		http.Error(w, "invalid quality preset", http.StatusBadRequest)
+		return
+	}
+
+	log.Printf("server: quality set to %q by %s", req.Quality, user.LoginName)
 	w.WriteHeader(http.StatusOK)
 }
 

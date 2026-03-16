@@ -77,7 +77,8 @@ func (e *Engine) startVideoTranscode(remoteTrack *webrtc.TrackRemote, user *auth
 	sdpFile.WriteString(sdpContent)
 	sdpFile.Close()
 
-	hw := mediautil.HwEncoder()
+	preset := mediautil.Presets[e.Quality()]
+	hw := mediautil.HwEncoder().WithPreset(preset)
 
 	ffArgs := []string{
 		"-fflags", "nobuffer",
@@ -92,9 +93,11 @@ func (e *Engine) startVideoTranscode(remoteTrack *webrtc.TrackRemote, user *auth
 	ffArgs = append(ffArgs,
 		"-vf", hw.VF,
 		"-c:v", hw.Encoder,
-		"-b:v", mediautil.VideoBitrate,
-		"-maxrate", mediautil.VideoMaxRate,
-		"-bufsize", mediautil.VideoBufSize,
+	)
+	ffArgs = append(ffArgs, hw.RateControl...)
+	ffArgs = append(ffArgs,
+		"-maxrate", preset.MaxRate,
+		"-bufsize", preset.BufSize,
 		"-g", "60",
 		"-fps_mode", "cfr",
 		"-r", "30",

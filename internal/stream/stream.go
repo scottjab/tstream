@@ -28,7 +28,8 @@ func NewManager() *Manager {
 func (sm *Manager) Stop() {}
 
 // StartRTMPStream accepts an inbound RTMP connection from OBS, transcodes it
-// to RTP via ffmpeg, and feeds the RTP packets into the WebRTC engine.
+// to multiple quality levels via ffmpeg, and feeds the RTP packets into the
+// WebRTC engine for per-viewer quality selection.
 func (sm *Manager) StartRTMPStream(ctx context.Context, conn net.Conn, user *auth.UserInfo, engine *rtc.Engine) error {
 	defer conn.Close()
 
@@ -40,26 +41,39 @@ func (sm *Manager) StartRTMPStream(ctx context.Context, conn net.Conn, user *aut
 	if err != nil {
 		return fmt.Errorf("find rtmp port: %w", err)
 	}
-	videoRTPPort, err := media.FindFreePort()
-	if err != nil {
-		return fmt.Errorf("find video rtp port: %w", err)
-	}
 	audioRTPPort, err := media.FindFreePort()
 	if err != nil {
 		return fmt.Errorf("find audio rtp port: %w", err)
 	}
 
-	videoTrack, err := webrtc.NewTrackLocalStaticRTP(
-		webrtc.RTPCodecCapability{
-			MimeType:    webrtc.MimeTypeH264,
-			ClockRate:   90000,
-			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
-		},
-		"video", "tstream-rtmp",
-	)
-	if err != nil {
-		return fmt.Errorf("create video track: %w", err)
+	// Set up multi-quality video outputs.
+	levels := media.RTMPQualityLevels()
+	type qualityPort struct {
+		rid     string
+		preset  media.QualityPreset
+		rtpPort int
 	}
+	qPorts := make([]qualityPort, len(levels))
+	for i, l := range levels {
+		port, err := media.FindFreePort()
+		if err != nil {
+			return fmt.Errorf("find rtp port for %s: %w", l.RID, err)
+		}
+		qPorts[i] = qualityPort{rid: l.RID, preset: l.Preset, rtpPort: port}
+	}
+
+	h264Codec := webrtc.RTPCodecCapability{
+		MimeType:    webrtc.MimeTypeH264,
+		ClockRate:   90000,
+		SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+	}
+
+	// Create RTMP quality layers for per-viewer fan-out.
+	rtmpLayers := make(map[string]*rtc.RTMPQualityLayer)
+	for _, qp := range qPorts {
+		rtmpLayers[qp.rid] = rtc.NewRTMPQualityLayer()
+	}
+
 	audioTrack, err := webrtc.NewTrackLocalStaticRTP(
 		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2},
 		"audio", "tstream-rtmp",
@@ -68,43 +82,55 @@ func (sm *Manager) StartRTMPStream(ctx context.Context, conn net.Conn, user *aut
 		return fmt.Errorf("create audio track: %w", err)
 	}
 
-	engine.SetRTMPTracks(videoTrack, audioTrack, user)
+	engine.SetRTMPMultiQuality(rtmpLayers, h264Codec, audioTrack, user)
 	defer func() {
 		engine.StopPublisher()
 		log.Printf("stream: RTMP stream from %s ended", user.LoginName)
 	}()
 
-	videoUDP, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", videoRTPPort))
-	if err != nil {
-		return fmt.Errorf("listen video rtp: %w", err)
-	}
-	defer videoUDP.Close()
-
-	audioUDP, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", audioRTPPort))
-	if err != nil {
-		return fmt.Errorf("listen audio rtp: %w", err)
-	}
-	defer audioUDP.Close()
-
+	// Build ffmpeg command with multi-quality outputs.
+	hw := media.HwEncoder()
 	rtmpURL := fmt.Sprintf("rtmp://127.0.0.1:%d/live/stream", rtmpPort)
 
-	hw := media.HwEncoder()
-
-	ffArgs := []string{
-		"-listen", "1",
-		"-i", rtmpURL,
+	// Split hw.Args into input args (before -i) and per-output encoder args.
+	var inputArgs, encoderArgs []string
+	if hw.Encoder == "h264_vaapi" {
+		inputArgs = hw.Args
+	} else {
+		encoderArgs = hw.Args
 	}
-	ffArgs = append(ffArgs, hw.Args...)
+
+	heights := make([]string, len(qPorts))
+	for i, qp := range qPorts {
+		heights[i] = qp.preset.Height
+	}
+
+	ffArgs := []string{"-listen", "1"}
+	ffArgs = append(ffArgs, inputArgs...)
+	ffArgs = append(ffArgs, "-i", rtmpURL)
+	ffArgs = append(ffArgs, "-filter_complex", hw.MultiQualityFilterComplex(heights))
+
+	// Per-quality video outputs.
+	for i, qp := range qPorts {
+		hwPreset := hw.WithPreset(qp.preset)
+		ffArgs = append(ffArgs,
+			"-map", fmt.Sprintf("[out%d]", i),
+			"-c:v", hw.Encoder,
+		)
+		ffArgs = append(ffArgs, encoderArgs...)
+		ffArgs = append(ffArgs, hwPreset.RateControl...)
+		ffArgs = append(ffArgs,
+			"-maxrate", qp.preset.MaxRate,
+			"-bufsize", qp.preset.BufSize,
+			"-an",
+			"-f", "rtp",
+			fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", qp.rtpPort),
+		)
+	}
+
+	// Audio output.
 	ffArgs = append(ffArgs,
-		"-vf", hw.VF,
-		"-c:v", hw.Encoder,
-		"-b:v", media.VideoBitrate,
-		"-maxrate", media.VideoMaxRate,
-		"-bufsize", media.VideoBufSize,
-		"-an",
-		"-f", "rtp",
-		fmt.Sprintf("rtp://127.0.0.1:%d?pkt_size=1200", videoRTPPort),
-		"-vn",
+		"-map", "0:a",
 		"-c:a", "libopus",
 		"-b:a", "128k",
 		"-f", "rtp",
@@ -120,6 +146,7 @@ func (sm *Manager) StartRTMPStream(ctx context.Context, conn net.Conn, user *aut
 	}
 
 	log.Printf("stream: waiting for ffmpeg RTMP listener on port %d", rtmpPort)
+	log.Printf("stream: ffmpeg multi-quality args: %v", ffArgs)
 
 	addr := fmt.Sprintf("127.0.0.1:%d", rtmpPort)
 	deadline := time.Now().Add(3 * time.Second)
@@ -136,14 +163,30 @@ func (sm *Manager) StartRTMPStream(ctx context.Context, conn net.Conn, user *aut
 	}
 	defer ffConn.Close()
 
-	log.Printf("stream: RTMP proxy active for %s (video RTP :%d, audio RTP :%d)", user.LoginName, videoRTPPort, audioRTPPort)
+	log.Printf("stream: RTMP multi-quality proxy active for %s (%d quality levels, audio RTP :%d)",
+		user.LoginName, len(qPorts), audioRTPPort)
 
-	done := make(chan struct{}, 3)
+	// Start UDP listeners and fan-out goroutines.
+	done := make(chan struct{}, len(qPorts)+2)
 
-	go func() {
-		defer func() { done <- struct{}{} }()
-		readRTPLoop(videoUDP, videoTrack)
-	}()
+	for _, qp := range qPorts {
+		udp, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", qp.rtpPort))
+		if err != nil {
+			return fmt.Errorf("listen rtp %s: %w", qp.rid, err)
+		}
+		defer udp.Close()
+		layer := rtmpLayers[qp.rid]
+		go func() {
+			defer func() { done <- struct{}{} }()
+			readRTPFanout(udp, layer)
+		}()
+	}
+
+	audioUDP, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", audioRTPPort))
+	if err != nil {
+		return fmt.Errorf("listen audio rtp: %w", err)
+	}
+	defer audioUDP.Close()
 	go func() {
 		defer func() { done <- struct{}{} }()
 		readRTPLoop(audioUDP, audioTrack)
@@ -175,5 +218,20 @@ func readRTPLoop(udpConn net.PacketConn, track *webrtc.TrackLocalStaticRTP) {
 		if err := track.WriteRTP(pkt); err != nil {
 			return
 		}
+	}
+}
+
+func readRTPFanout(udpConn net.PacketConn, layer *rtc.RTMPQualityLayer) {
+	buf := make([]byte, 1500)
+	for {
+		n, _, err := udpConn.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		pkt := &rtp.Packet{}
+		if err := pkt.Unmarshal(buf[:n]); err != nil {
+			continue
+		}
+		layer.WriteRTP(pkt)
 	}
 }

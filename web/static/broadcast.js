@@ -25,6 +25,7 @@
     var toastContainer = document.getElementById('toast-container');
     var screenAudioOptions = document.getElementById('screen-audio-options');
     var screenMicSelect = document.getElementById('screen-mic-select');
+    var qualitySelect = document.getElementById('quality-select');
 
     // ==================== State ====================
     var mediaStream = null;      // original capture (used for preview)
@@ -360,24 +361,21 @@
         var pc = new RTCPeerConnection({});
 
         // Add all tracks from the broadcast stream.
+        // Video uses simulcast (3 spatial layers) so the SFU can pick the
+        // best quality per viewer. Simulcast requires VP8/VP9, so we skip
+        // H264 codec preferences here — the server transcodes only for RTMP.
         broadcastStream.getTracks().forEach(function (track) {
-            var sender = pc.addTrack(track, broadcastStream);
-
-            // For camera: prefer H264 (phones natively support it, good for iOS viewers).
-            // For screen: let Chrome pick its best codec (VP8 — H264 encoding may
-            // not be available on Linux).
-            if (track.kind === 'video' && sourceMode === 'camera') {
-                var transceiver = pc.getTransceivers().find(function (t) {
-                    return t.sender === sender;
+            if (track.kind === 'video') {
+                pc.addTransceiver(track, {
+                    streams: [broadcastStream],
+                    sendEncodings: [
+                        { rid: 'h', maxBitrate: 3000000 },
+                        { rid: 'm', maxBitrate: 1000000, scaleResolutionDownBy: 2 },
+                        { rid: 'l', maxBitrate: 500000, scaleResolutionDownBy: 4 }
+                    ]
                 });
-                if (transceiver && transceiver.setCodecPreferences) {
-                    var allCodecs = RTCRtpSender.getCapabilities('video').codecs;
-                    var h264 = allCodecs.filter(function (c) { return c.mimeType === 'video/H264'; });
-                    var others = allCodecs.filter(function (c) { return c.mimeType !== 'video/H264'; });
-                    if (h264.length > 0) {
-                        transceiver.setCodecPreferences(h264.concat(others));
-                    }
-                }
+            } else {
+                pc.addTrack(track, broadcastStream);
             }
         });
 
@@ -492,6 +490,35 @@
                     body: JSON.stringify({ title: streamTitleInput.value.trim() })
                 }).catch(function () {});
             }, 500);
+        });
+    }
+
+    // ==================== Quality Preset ====================
+    // Fetch current quality on load and sync the dropdown.
+    fetch('/api/quality')
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+            if (data.current && qualitySelect) {
+                qualitySelect.value = data.current;
+            }
+        })
+        .catch(function () {});
+
+    if (qualitySelect) {
+        qualitySelect.addEventListener('change', function () {
+            fetch('/api/quality', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ quality: qualitySelect.value })
+            }).then(function (r) {
+                if (r.ok) {
+                    showToast('Quality set to ' + qualitySelect.options[qualitySelect.selectedIndex].text, 'success');
+                } else {
+                    showToast('Failed to set quality', 'error');
+                }
+            }).catch(function () {
+                showToast('Failed to set quality', 'error');
+            });
         });
     }
 

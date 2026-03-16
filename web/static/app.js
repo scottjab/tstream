@@ -160,18 +160,11 @@
             }
         };
 
-        // Receive-only transceivers, preferring H264 for iOS/Safari compatibility.
-        var videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+        // Receive-only transceivers. Accept all video codecs so that both
+        // simulcast (VP8) and non-simulcast (H264) streams work. The server's
+        // WHEP handler uses SetCodecPreferences to match the active codec.
+        pc.addTransceiver('video', { direction: 'recvonly' });
         pc.addTransceiver('audio', { direction: 'recvonly' });
-
-        if (videoTransceiver.setCodecPreferences) {
-            var allCodecs = RTCRtpReceiver.getCapabilities('video').codecs;
-            var h264 = allCodecs.filter(function (c) { return c.mimeType === 'video/H264'; });
-            var others = allCodecs.filter(function (c) { return c.mimeType !== 'video/H264'; });
-            if (h264.length > 0) {
-                videoTransceiver.setCodecPreferences(h264.concat(others));
-            }
-        }
 
         pc.createOffer().then(function (offer) {
             return pc.setLocalDescription(offer);

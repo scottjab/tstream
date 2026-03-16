@@ -9,9 +9,47 @@ import (
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/intervalpli"
+	"github.com/pion/rtcp"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 	"github.com/scottjab/tstream/internal/auth"
+	"github.com/scottjab/tstream/internal/media"
 )
+
+// viewerState tracks a viewer's peer connection and simulcast layer info.
+type viewerState struct {
+	pc           *webrtc.PeerConnection
+	videoTrack   *webrtc.TrackLocalStaticRTP // per-viewer track (simulcast only)
+	currentLayer string                      // current RID (simulcast only)
+}
+
+// simulcastLayer fans out RTP packets from one remote track to subscribed viewers.
+type simulcastLayer struct {
+	remote  *webrtc.TrackRemote
+	mu      sync.RWMutex
+	viewers map[string]*webrtc.TrackLocalStaticRTP
+}
+
+// RTMPQualityLayer fans out RTP packets from an RTMP multi-quality
+// ffmpeg output to subscribed viewer tracks.
+type RTMPQualityLayer struct {
+	mu      sync.RWMutex
+	viewers map[string]*webrtc.TrackLocalStaticRTP
+}
+
+// NewRTMPQualityLayer creates a new layer for RTMP multi-quality fan-out.
+func NewRTMPQualityLayer() *RTMPQualityLayer {
+	return &RTMPQualityLayer{viewers: make(map[string]*webrtc.TrackLocalStaticRTP)}
+}
+
+// WriteRTP fans out an RTP packet to all subscribed viewer tracks.
+func (l *RTMPQualityLayer) WriteRTP(pkt *rtp.Packet) {
+	l.mu.RLock()
+	for _, vt := range l.viewers {
+		_ = vt.WriteRTP(pkt)
+	}
+	l.mu.RUnlock()
+}
 
 // Engine is a simple SFU that receives one publisher and fans out to
 // multiple viewers via Pion WebRTC.
@@ -23,15 +61,24 @@ type Engine struct {
 	title       string
 	viewerCount atomic.Int32
 
+	quality         string // quality preset name
 	publisherPC     *webrtc.PeerConnection
 	resourceSeq     int
 	transcodeCancel func()
 
-	// Local tracks that viewers subscribe to.
+	// Local tracks that viewers subscribe to (non-simulcast path).
 	videoTrack webrtc.TrackLocal
 	audioTrack *webrtc.TrackLocalStaticRTP
 
-	viewers map[string]*webrtc.PeerConnection
+	// Simulcast state (nil when not using simulcast).
+	simulcastLayers map[string]*simulcastLayer
+	simulcastCodec  webrtc.RTPCodecCapability
+
+	// RTMP multi-quality state (nil when not using multi-quality RTMP).
+	rtmpLayers    map[string]*RTMPQualityLayer
+	rtmpLayerCodec webrtc.RTPCodecCapability
+
+	viewers map[string]*viewerState
 }
 
 // NewEngine creates a new Engine with a configured Pion API.
@@ -89,7 +136,8 @@ func NewEngine() *Engine {
 
 	return &Engine{
 		api:     api,
-		viewers: make(map[string]*webrtc.PeerConnection),
+		quality: media.DefaultPresetName,
+		viewers: make(map[string]*viewerState),
 	}
 }
 
@@ -124,6 +172,24 @@ func (e *Engine) SetTitle(title string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.title = title
+}
+
+// Quality returns the current quality preset name.
+func (e *Engine) Quality() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.quality
+}
+
+// SetQuality sets the quality preset by key name. Returns false if the name is invalid.
+func (e *Engine) SetQuality(name string) bool {
+	if _, ok := media.Presets[name]; !ok {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.quality = name
+	return true
 }
 
 // ViewerCount returns the current number of viewers.
@@ -195,6 +261,47 @@ func (e *Engine) HandleWHIP(offerSDP string, user *auth.UserInfo) (answerSDP str
 				if _, err := localTrack.Write(buf[:n]); err != nil {
 					return
 				}
+			}
+			return
+		}
+
+		// Check for simulcast (RID present on track).
+		if rid := remoteTrack.RID(); rid != "" {
+			e.mu.Lock()
+			if e.simulcastLayers == nil {
+				e.simulcastLayers = make(map[string]*simulcastLayer)
+			}
+			layer := &simulcastLayer{
+				remote:  remoteTrack,
+				viewers: make(map[string]*webrtc.TrackLocalStaticRTP),
+			}
+			e.simulcastLayers[rid] = layer
+			if !e.live {
+				e.live = true
+				e.streamer = user
+				e.simulcastCodec = codec.RTPCodecCapability
+			}
+			e.mu.Unlock()
+
+			log.Printf("rtc: simulcast layer %s: %s", rid, codec.MimeType)
+
+			// Fan-out goroutine: read RTP from this layer and write to all subscribed viewers.
+			buf := make([]byte, 1500)
+			for {
+				n, _, readErr := remoteTrack.Read(buf)
+				if readErr != nil {
+					log.Printf("rtc: simulcast layer %s ended: %v", rid, readErr)
+					return
+				}
+				pkt := &rtp.Packet{}
+				if err := pkt.Unmarshal(buf[:n]); err != nil {
+					continue
+				}
+				layer.mu.RLock()
+				for _, vt := range layer.viewers {
+					_ = vt.WriteRTP(pkt)
+				}
+				layer.mu.RUnlock()
 			}
 			return
 		}
@@ -282,6 +389,10 @@ func (e *Engine) HandleWHEP(offerSDP string) (answerSDP string, resourceID strin
 	}
 	videoTrack := e.videoTrack
 	audioTrack := e.audioTrack
+	simulcastActive := len(e.simulcastLayers) > 0
+	simulcastCodec := e.simulcastCodec
+	rtmpMQActive := len(e.rtmpLayers) > 0
+	rtmpMQCodec := e.rtmpLayerCodec
 	resourceID = e.nextResourceID("whep")
 	e.mu.Unlock()
 
@@ -290,7 +401,101 @@ func (e *Engine) HandleWHEP(offerSDP string) (answerSDP string, resourceID strin
 		return "", "", fmt.Errorf("new peer connection: %w", err)
 	}
 
-	if videoTrack != nil {
+	vs := &viewerState{pc: pc}
+
+	if simulcastActive {
+		// Simulcast: create a per-viewer track and subscribe to best layer.
+		viewerVideoTrack, err := webrtc.NewTrackLocalStaticRTP(
+			simulcastCodec,
+			"video", "tstream-sim",
+		)
+		if err != nil {
+			pc.Close()
+			return "", "", fmt.Errorf("create simulcast viewer track: %w", err)
+		}
+
+		sender, err := pc.AddTrack(viewerVideoTrack)
+		if err != nil {
+			pc.Close()
+			return "", "", fmt.Errorf("add simulcast video track: %w", err)
+		}
+
+		// Set codec preferences to match simulcast codec.
+		for _, tr := range pc.GetTransceivers() {
+			if tr.Sender() == sender {
+				if err := tr.SetCodecPreferences([]webrtc.RTPCodecParameters{{
+					RTPCodecCapability: simulcastCodec,
+					PayloadType:        0,
+				}}); err != nil {
+					log.Printf("rtc: SetCodecPreferences: %v", err)
+				}
+				break
+			}
+		}
+
+		defaultRID := e.selectDefaultLayer()
+		vs.videoTrack = viewerVideoTrack
+		vs.currentLayer = defaultRID
+
+		// Register in the layer's fan-out map.
+		e.mu.RLock()
+		if layer, ok := e.simulcastLayers[defaultRID]; ok {
+			layer.mu.Lock()
+			layer.viewers[resourceID] = viewerVideoTrack
+			layer.mu.Unlock()
+		}
+		e.mu.RUnlock()
+
+		log.Printf("rtc: viewer %s subscribed to simulcast layer %s", resourceID, defaultRID)
+
+		// Read RTCP from viewer for bandwidth-based layer switching.
+		go e.readViewerRTCP(resourceID, sender)
+	} else if rtmpMQActive {
+		// RTMP multi-quality: per-viewer track with layer selection.
+		viewerVideoTrack, err := webrtc.NewTrackLocalStaticRTP(
+			rtmpMQCodec,
+			"video", "tstream-mq",
+		)
+		if err != nil {
+			pc.Close()
+			return "", "", fmt.Errorf("create rtmp-mq viewer track: %w", err)
+		}
+
+		sender, err := pc.AddTrack(viewerVideoTrack)
+		if err != nil {
+			pc.Close()
+			return "", "", fmt.Errorf("add rtmp-mq video track: %w", err)
+		}
+
+		for _, tr := range pc.GetTransceivers() {
+			if tr.Sender() == sender {
+				if err := tr.SetCodecPreferences([]webrtc.RTPCodecParameters{{
+					RTPCodecCapability: rtmpMQCodec,
+					PayloadType:        0,
+				}}); err != nil {
+					log.Printf("rtc: SetCodecPreferences: %v", err)
+				}
+				break
+			}
+		}
+
+		defaultRID := e.selectDefaultLayer()
+		vs.videoTrack = viewerVideoTrack
+		vs.currentLayer = defaultRID
+
+		e.mu.RLock()
+		if layer, ok := e.rtmpLayers[defaultRID]; ok {
+			layer.mu.Lock()
+			layer.viewers[resourceID] = viewerVideoTrack
+			layer.mu.Unlock()
+		}
+		e.mu.RUnlock()
+
+		log.Printf("rtc: viewer %s subscribed to RTMP quality layer %s", resourceID, defaultRID)
+
+		go e.readViewerRTCP(resourceID, sender)
+	} else if videoTrack != nil {
+		// Non-simulcast, non-multi-quality: shared video track.
 		sender, err := pc.AddTrack(videoTrack)
 		if err != nil {
 			pc.Close()
@@ -354,7 +559,7 @@ func (e *Engine) HandleWHEP(offerSDP string) (answerSDP string, resourceID strin
 	<-gatherComplete
 
 	e.mu.Lock()
-	e.viewers[resourceID] = pc
+	e.viewers[resourceID] = vs
 	e.mu.Unlock()
 
 	e.viewerCount.Add(1)
@@ -368,8 +573,9 @@ func (e *Engine) DeleteSession(resourceID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if pc, ok := e.viewers[resourceID]; ok {
-		pc.Close()
+	if vs, ok := e.viewers[resourceID]; ok {
+		vs.pc.Close()
+		e.unsubLayerLocked(resourceID, vs)
 		delete(e.viewers, resourceID)
 		e.viewerCount.Add(-1)
 		return
@@ -380,10 +586,29 @@ func (e *Engine) removeViewer(resourceID string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	if pc, ok := e.viewers[resourceID]; ok {
-		pc.Close()
+	if vs, ok := e.viewers[resourceID]; ok {
+		vs.pc.Close()
+		e.unsubLayerLocked(resourceID, vs)
 		delete(e.viewers, resourceID)
 		e.viewerCount.Add(-1)
+	}
+}
+
+// unsubLayerLocked removes a viewer from its quality layer's fan-out map.
+// Caller must hold e.mu.
+func (e *Engine) unsubLayerLocked(resourceID string, vs *viewerState) {
+	if vs.currentLayer == "" {
+		return
+	}
+	if layer, ok := e.simulcastLayers[vs.currentLayer]; ok {
+		layer.mu.Lock()
+		delete(layer.viewers, resourceID)
+		layer.mu.Unlock()
+	}
+	if layer, ok := e.rtmpLayers[vs.currentLayer]; ok {
+		layer.mu.Lock()
+		delete(layer.viewers, resourceID)
+		layer.mu.Unlock()
 	}
 }
 
@@ -406,8 +631,28 @@ func (e *Engine) StopPublisher() {
 	e.videoTrack = nil
 	e.audioTrack = nil
 
-	for id, pc := range e.viewers {
-		pc.Close()
+	// Clear simulcast state.
+	for _, layer := range e.simulcastLayers {
+		layer.mu.Lock()
+		for id := range layer.viewers {
+			delete(layer.viewers, id)
+		}
+		layer.mu.Unlock()
+	}
+	e.simulcastLayers = nil
+
+	// Clear RTMP multi-quality state.
+	for _, layer := range e.rtmpLayers {
+		layer.mu.Lock()
+		for id := range layer.viewers {
+			delete(layer.viewers, id)
+		}
+		layer.mu.Unlock()
+	}
+	e.rtmpLayers = nil
+
+	for id, vs := range e.viewers {
+		vs.pc.Close()
 		delete(e.viewers, id)
 	}
 	e.viewerCount.Store(0)
@@ -424,7 +669,121 @@ func (e *Engine) SetRTMPTracks(video, audio *webrtc.TrackLocalStaticRTP, user *a
 	e.streamer = user
 }
 
+// SetRTMPMultiQuality registers RTMP multi-quality layers and an audio track
+// so that viewers can subscribe via WHEP with per-viewer quality selection.
+func (e *Engine) SetRTMPMultiQuality(layers map[string]*RTMPQualityLayer, codec webrtc.RTPCodecCapability, audio *webrtc.TrackLocalStaticRTP, user *auth.UserInfo) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.rtmpLayers = layers
+	e.rtmpLayerCodec = codec
+	e.audioTrack = audio
+	e.live = true
+	e.streamer = user
+}
+
 // Stop shuts down all connections.
 func (e *Engine) Stop() {
 	e.StopPublisher()
+}
+
+// selectDefaultLayer returns the highest-quality RID available
+// from either simulcast or RTMP quality layers.
+func (e *Engine) selectDefaultLayer() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, rid := range []string{"h", "m", "l"} {
+		if _, ok := e.simulcastLayers[rid]; ok {
+			return rid
+		}
+		if _, ok := e.rtmpLayers[rid]; ok {
+			return rid
+		}
+	}
+	for rid := range e.simulcastLayers {
+		return rid
+	}
+	for rid := range e.rtmpLayers {
+		return rid
+	}
+	return "h"
+}
+
+// readViewerRTCP reads RTCP packets from a viewer's sender and switches
+// simulcast layers based on REMB bandwidth estimates.
+func (e *Engine) readViewerRTCP(viewerID string, sender *webrtc.RTPSender) {
+	for {
+		packets, _, err := sender.ReadRTCP()
+		if err != nil {
+			return
+		}
+		for _, pkt := range packets {
+			remb, ok := pkt.(*rtcp.ReceiverEstimatedMaximumBitrate)
+			if !ok {
+				continue
+			}
+			newRID := layerForBitrate(remb.Bitrate)
+
+			e.mu.RLock()
+			vs, exists := e.viewers[viewerID]
+			e.mu.RUnlock()
+			if !exists || vs.currentLayer == newRID {
+				continue
+			}
+
+			e.switchViewerLayer(viewerID, newRID)
+		}
+	}
+}
+
+// layerForBitrate maps an estimated bitrate to a simulcast RID.
+func layerForBitrate(bps float32) string {
+	switch {
+	case bps > 2_500_000:
+		return "h"
+	case bps > 1_000_000:
+		return "m"
+	default:
+		return "l"
+	}
+}
+
+// switchViewerLayer moves a viewer from its current quality layer to newRID.
+// Works for both simulcast and RTMP multi-quality layers.
+func (e *Engine) switchViewerLayer(viewerID, newRID string) {
+	e.mu.Lock()
+	vs, ok := e.viewers[viewerID]
+	if !ok {
+		e.mu.Unlock()
+		return
+	}
+	oldRID := vs.currentLayer
+	vs.currentLayer = newRID
+	videoTrack := vs.videoTrack
+	e.mu.Unlock()
+
+	// Unsubscribe from old layer (check both simulcast and RTMP).
+	if oldLayer, ok := e.simulcastLayers[oldRID]; ok {
+		oldLayer.mu.Lock()
+		delete(oldLayer.viewers, viewerID)
+		oldLayer.mu.Unlock()
+	}
+	if oldLayer, ok := e.rtmpLayers[oldRID]; ok {
+		oldLayer.mu.Lock()
+		delete(oldLayer.viewers, viewerID)
+		oldLayer.mu.Unlock()
+	}
+
+	// Subscribe to new layer.
+	if newLayer, ok := e.simulcastLayers[newRID]; ok {
+		newLayer.mu.Lock()
+		newLayer.viewers[viewerID] = videoTrack
+		newLayer.mu.Unlock()
+	}
+	if newLayer, ok := e.rtmpLayers[newRID]; ok {
+		newLayer.mu.Lock()
+		newLayer.viewers[viewerID] = videoTrack
+		newLayer.mu.Unlock()
+	}
+
+	log.Printf("rtc: viewer %s switched from layer %s to %s", viewerID, oldRID, newRID)
 }
