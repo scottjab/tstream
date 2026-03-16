@@ -25,9 +25,10 @@ type viewerState struct {
 
 // simulcastLayer fans out RTP packets from one remote track to subscribed viewers.
 type simulcastLayer struct {
-	remote  *webrtc.TrackRemote
-	mu      sync.RWMutex
-	viewers map[string]*webrtc.TrackLocalStaticRTP
+	remote      *webrtc.TrackRemote
+	mu          sync.RWMutex
+	viewers     map[string]*webrtc.TrackLocalStaticRTP
+	transcodeCh chan *rtp.Packet // optional: tees packets to H264 fallback transcoder
 }
 
 // RTMPQualityLayer fans out RTP packets from an RTMP multi-quality
@@ -74,8 +75,12 @@ type Engine struct {
 	simulcastLayers map[string]*simulcastLayer
 	simulcastCodec  webrtc.RTPCodecCapability
 
+	// H264 fallback track for viewers that don't support VP8 (e.g. iOS Safari).
+	// Produced by transcoding the highest simulcast layer.
+	h264Fallback *webrtc.TrackLocalStaticSample
+
 	// RTMP multi-quality state (nil when not using multi-quality RTMP).
-	rtmpLayers    map[string]*RTMPQualityLayer
+	rtmpLayers     map[string]*RTMPQualityLayer
 	rtmpLayerCodec webrtc.RTPCodecCapability
 
 	viewers map[string]*viewerState
@@ -275,6 +280,12 @@ func (e *Engine) HandleWHIP(offerSDP string, user *auth.UserInfo) (answerSDP str
 				remote:  remoteTrack,
 				viewers: make(map[string]*webrtc.TrackLocalStaticRTP),
 			}
+			// For the high layer, set up an H264 fallback transcoder
+			// so iOS/Safari viewers can watch the stream.
+			if rid == "h" {
+				layer.transcodeCh = make(chan *rtp.Packet, 300)
+				go e.startSimulcastFallbackTranscode(layer.transcodeCh)
+			}
 			e.simulcastLayers[rid] = layer
 			if !e.live {
 				e.live = true
@@ -291,6 +302,9 @@ func (e *Engine) HandleWHIP(offerSDP string, user *auth.UserInfo) (answerSDP str
 				n, _, readErr := remoteTrack.Read(buf)
 				if readErr != nil {
 					log.Printf("rtc: simulcast layer %s ended: %v", rid, readErr)
+					if layer.transcodeCh != nil {
+						close(layer.transcodeCh)
+					}
 					return
 				}
 				pkt := &rtp.Packet{}
@@ -302,6 +316,13 @@ func (e *Engine) HandleWHIP(offerSDP string, user *auth.UserInfo) (answerSDP str
 					_ = vt.WriteRTP(pkt)
 				}
 				layer.mu.RUnlock()
+				// Tee to H264 fallback transcoder if active.
+				if layer.transcodeCh != nil {
+					select {
+					case layer.transcodeCh <- pkt.Clone():
+					default: // drop if transcoder can't keep up
+					}
+				}
 			}
 			return
 		}
@@ -391,10 +412,14 @@ func (e *Engine) HandleWHEP(offerSDP string) (answerSDP string, resourceID strin
 	audioTrack := e.audioTrack
 	simulcastActive := len(e.simulcastLayers) > 0
 	simulcastCodec := e.simulcastCodec
+	h264Fallback := e.h264Fallback
 	rtmpMQActive := len(e.rtmpLayers) > 0
 	rtmpMQCodec := e.rtmpLayerCodec
 	resourceID = e.nextResourceID("whep")
 	e.mu.Unlock()
+
+	// Check if the viewer supports VP8. iOS Safari only supports H264.
+	viewerSupportsVP8 := strings.Contains(offerSDP, "VP8")
 
 	pc, err := e.api.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
@@ -403,7 +428,31 @@ func (e *Engine) HandleWHEP(offerSDP string) (answerSDP string, resourceID strin
 
 	vs := &viewerState{pc: pc}
 
-	if simulcastActive {
+	if simulcastActive && !viewerSupportsVP8 && h264Fallback != nil {
+		// Viewer doesn't support VP8 (e.g. iOS Safari) — use H264 fallback track.
+		sender, err := pc.AddTrack(h264Fallback)
+		if err != nil {
+			pc.Close()
+			return "", "", fmt.Errorf("add h264 fallback track: %w", err)
+		}
+		// Set codec preferences to H264 only.
+		for _, tr := range pc.GetTransceivers() {
+			if tr.Sender() == sender {
+				if err := tr.SetCodecPreferences([]webrtc.RTPCodecParameters{{
+					RTPCodecCapability: webrtc.RTPCodecCapability{
+						MimeType:    webrtc.MimeTypeH264,
+						ClockRate:   90000,
+						SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+					},
+					PayloadType: 0,
+				}}); err != nil {
+					log.Printf("rtc: SetCodecPreferences H264 fallback: %v", err)
+				}
+				break
+			}
+		}
+		log.Printf("rtc: viewer %s using H264 fallback (no VP8 support)", resourceID)
+	} else if simulcastActive {
 		// Simulcast: create a per-viewer track and subscribe to best layer.
 		viewerVideoTrack, err := webrtc.NewTrackLocalStaticRTP(
 			simulcastCodec,
@@ -640,6 +689,7 @@ func (e *Engine) StopPublisher() {
 		layer.mu.Unlock()
 	}
 	e.simulcastLayers = nil
+	e.h264Fallback = nil
 
 	// Clear RTMP multi-quality state.
 	for _, layer := range e.rtmpLayers {

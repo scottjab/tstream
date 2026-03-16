@@ -45,13 +45,76 @@ func (e *Engine) startVideoTranscode(remoteTrack *webrtc.TrackRemote, user *auth
 	go runLibavTranscode(ctx, cancel, remoteTrack, h264Track, e)
 }
 
-// runLibavTranscode reads VP8 RTP from the WebRTC track, reassembles frames,
-// decodes with libvpx, scales, encodes to H264, and writes samples to the
-// output track. All libav resources are managed within this goroutine.
+// startSimulcastFallbackTranscode creates an H264 fallback track by
+// transcoding VP8 RTP packets teed from the highest simulcast layer.
+// This allows viewers that don't support VP8 (e.g. iOS Safari) to watch.
+func (e *Engine) startSimulcastFallbackTranscode(ch <-chan *rtp.Packet) {
+	h264Track, err := webrtc.NewTrackLocalStaticSample(
+		webrtc.RTPCodecCapability{
+			MimeType:    webrtc.MimeTypeH264,
+			ClockRate:   90000,
+			SDPFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+		},
+		"video", "tstream-fallback",
+	)
+	if err != nil {
+		log.Printf("rtc: fallback transcode: create h264 track: %v", err)
+		return
+	}
+
+	e.mu.Lock()
+	e.h264Fallback = h264Track
+	e.mu.Unlock()
+
+	log.Printf("rtc: starting H264 fallback transcoder for simulcast")
+	runLibavTranscodeFromChannel(ch, h264Track, e, "source")
+}
+
+// runLibavTranscode reads VP8 RTP from a WebRTC TrackRemote, reassembles
+// frames, decodes, scales, encodes to H264, and writes samples.
 func runLibavTranscode(ctx context.Context, cancel context.CancelFunc, remoteTrack *webrtc.TrackRemote, h264Track *webrtc.TrackLocalStaticSample, e *Engine) {
 	defer cancel()
 
-	preset := mediautil.Presets[e.Quality()]
+	// Wrap the TrackRemote read into a channel so we can share the pipeline.
+	ch := make(chan *rtp.Packet, 300)
+	go func() {
+		defer close(ch)
+		buf := make([]byte, 1500)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			n, _, err := remoteTrack.Read(buf)
+			if err != nil {
+				log.Printf("rtc: transcode: publisher track ended: %v", err)
+				return
+			}
+			pkt := &rtp.Packet{}
+			if err := pkt.Unmarshal(buf[:n]); err != nil {
+				continue
+			}
+			select {
+			case ch <- pkt:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+
+	runLibavTranscodeFromChannel(ch, h264Track, e, "")
+}
+
+// runLibavTranscodeFromChannel is the shared VP8→H264 transcode pipeline.
+// It reads pre-parsed RTP packets from a channel, reassembles VP8 frames,
+// decodes with libvpx, scales, encodes to H264, and writes samples.
+func runLibavTranscodeFromChannel(ch <-chan *rtp.Packet, h264Track *webrtc.TrackLocalStaticSample, e *Engine, presetOverride string) {
+	presetName := presetOverride
+	if presetName == "" {
+		presetName = e.Quality()
+	}
+	preset := mediautil.Presets[presetName]
 
 	// --- Decoder setup ---
 	vp8Codec := astiav.FindDecoder(astiav.CodecIDVp8)
@@ -96,14 +159,13 @@ func runLibavTranscode(ctx context.Context, cancel context.CancelFunc, remoteTra
 	case "360":
 		targetHeight = 360
 	}
-	// Width will be determined after first decoded frame.
 
 	encCtx.SetHeight(targetHeight)
 	encCtx.SetPixelFormat(astiav.PixelFormatYuv420P)
 	encCtx.SetTimeBase(astiav.NewRational(1, 30))
 	encCtx.SetFramerate(astiav.NewRational(30, 1))
 	encCtx.SetGopSize(60)
-	encCtx.SetThreadCount(4)
+	encCtx.SetThreadCount(0) // let libav pick optimal thread count
 
 	// Allocate reusable libav objects.
 	inPkt := astiav.AllocPacket()
@@ -141,42 +203,22 @@ func runLibavTranscode(ctx context.Context, cancel context.CancelFunc, remoteTra
 	var frameCount int64
 	const frameDuration = time.Second / 30
 
-	// Encoder opened lazily after first decoded frame reveals dimensions.
 	encoderOpened := false
+	needsScale := false
 	var swsCtx *astiav.SoftwareScaleContext
 	var pts int64
+	vp8Depacketizer := &codecs.VP8Packet{}
 
-	rtpBuf := make([]byte, 1500)
-	vp8Pkt := &codecs.VP8Packet{}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		n, _, readErr := remoteTrack.Read(rtpBuf)
-		if readErr != nil {
-			log.Printf("rtc: transcode: publisher track ended: %v", readErr)
-			return
-		}
-
-		// Parse RTP packet.
-		rtpPacket := &rtp.Packet{}
-		if err := rtpPacket.Unmarshal(rtpBuf[:n]); err != nil {
-			continue
-		}
-
+	for rtpPacket := range ch {
 		// Depacketize VP8 payload.
-		vp8Payload, err := vp8Pkt.Unmarshal(rtpPacket.Payload)
+		vp8Payload, err := vp8Depacketizer.Unmarshal(rtpPacket.Payload)
 		if err != nil {
 			continue
 		}
 
 		// Start of new VP8 partition resets accumulator if we somehow
 		// missed the marker bit on the previous frame.
-		if vp8Pkt.S == 1 && vp8Pkt.PID == 0 && len(frameBuf) > 0 {
+		if vp8Depacketizer.S == 1 && vp8Depacketizer.PID == 0 && len(frameBuf) > 0 {
 			frameBuf = frameBuf[:0]
 		}
 
@@ -187,7 +229,6 @@ func runLibavTranscode(ctx context.Context, cancel context.CancelFunc, remoteTra
 			continue
 		}
 
-		// We have a complete VP8 frame in frameBuf.
 		if len(frameBuf) == 0 {
 			continue
 		}
@@ -223,59 +264,85 @@ func runLibavTranscode(ctx context.Context, cancel context.CancelFunc, remoteTra
 			if !encoderOpened {
 				srcW := decodedFrame.Width()
 				srcH := decodedFrame.Height()
+				srcFmt := decodedFrame.PixelFormat()
 
-				// Compute target width preserving aspect ratio, rounded to even.
 				targetWidth := srcW * targetHeight / srcH
 				if targetWidth%2 != 0 {
 					targetWidth++
 				}
 				encCtx.SetWidth(targetWidth)
 
-				if err := encCtx.Open(h264Enc, nil); err != nil {
+				// Skip scaling entirely if dimensions and pixel format match.
+				needsScale = srcW != targetWidth || srcH != targetHeight || srcFmt != astiav.PixelFormatYuv420P
+
+				// Set encoder options for low-latency realtime encoding.
+				encOpts := astiav.NewDictionary()
+				defer encOpts.Free()
+				if encoderName == "libx264" {
+					encOpts.Set("preset", "ultrafast", astiav.NewDictionaryFlags())
+					encOpts.Set("tune", "zerolatency", astiav.NewDictionaryFlags())
+					encOpts.Set("crf", "23", astiav.NewDictionaryFlags())
+				} else if encoderName == "h264_nvenc" {
+					encOpts.Set("preset", "p1", astiav.NewDictionaryFlags())
+					encOpts.Set("tune", "ll", astiav.NewDictionaryFlags())
+					encOpts.Set("rc", "vbr", astiav.NewDictionaryFlags())
+					encOpts.Set("cq", "23", astiav.NewDictionaryFlags())
+				} else if encoderName == "h264_vaapi" {
+					encOpts.Set("global_quality", "23", astiav.NewDictionaryFlags())
+				} else if encoderName == "h264_qsv" {
+					encOpts.Set("preset", "veryfast", astiav.NewDictionaryFlags())
+					encOpts.Set("global_quality", "23", astiav.NewDictionaryFlags())
+				}
+				if err := encCtx.Open(h264Enc, encOpts); err != nil {
 					log.Printf("rtc: transcode: open H264 encoder: %v", err)
 					decodedFrame.Unref()
 					return
 				}
 				encoderOpened = true
 
-				// Set up scaler.
-				var scaleErr error
-				swsCtx, scaleErr = astiav.CreateSoftwareScaleContext(
-					srcW, srcH, decodedFrame.PixelFormat(),
-					targetWidth, targetHeight, astiav.PixelFormatYuv420P,
-					astiav.NewSoftwareScaleContextFlags(astiav.SoftwareScaleContextFlagBilinear),
-				)
-				if scaleErr != nil {
-					log.Printf("rtc: transcode: create swscale context: %v", scaleErr)
-					decodedFrame.Unref()
-					return
-				}
-				defer swsCtx.Free()
+				if needsScale {
+					var scaleErr error
+					swsCtx, scaleErr = astiav.CreateSoftwareScaleContext(
+						srcW, srcH, srcFmt,
+						targetWidth, targetHeight, astiav.PixelFormatYuv420P,
+						astiav.NewSoftwareScaleContextFlags(astiav.SoftwareScaleContextFlagBilinear),
+					)
+					if scaleErr != nil {
+						log.Printf("rtc: transcode: create swscale context: %v", scaleErr)
+						decodedFrame.Unref()
+						return
+					}
+					defer swsCtx.Free()
 
-				// Prepare scaled frame buffer.
-				scaledFrame.SetWidth(targetWidth)
-				scaledFrame.SetHeight(targetHeight)
-				scaledFrame.SetPixelFormat(astiav.PixelFormatYuv420P)
-				if err := scaledFrame.AllocBuffer(32); err != nil {
-					log.Printf("rtc: transcode: alloc scaled frame buffer: %v", err)
-					decodedFrame.Unref()
-					return
+					scaledFrame.SetWidth(targetWidth)
+					scaledFrame.SetHeight(targetHeight)
+					scaledFrame.SetPixelFormat(astiav.PixelFormatYuv420P)
+					if err := scaledFrame.AllocBuffer(32); err != nil {
+						log.Printf("rtc: transcode: alloc scaled frame buffer: %v", err)
+						decodedFrame.Unref()
+						return
+					}
+					log.Printf("rtc: transcode: initialized %dx%d → %dx%d (scaling)", srcW, srcH, targetWidth, targetHeight)
+				} else {
+					log.Printf("rtc: transcode: initialized %dx%d (no scaling needed)", srcW, srcH)
 				}
-
-				log.Printf("rtc: transcode: initialized %dx%d → %dx%d", srcW, srcH, targetWidth, targetHeight)
 			}
 
-			// Scale.
-			if err := swsCtx.ScaleFrame(decodedFrame, scaledFrame); err != nil {
-				log.Printf("rtc: transcode: scale: %v", err)
-				decodedFrame.Unref()
-				continue
+			// Scale if needed, otherwise encode decoded frame directly.
+			encFrame := decodedFrame
+			if needsScale {
+				if err := swsCtx.ScaleFrame(decodedFrame, scaledFrame); err != nil {
+					log.Printf("rtc: transcode: scale: %v", err)
+					decodedFrame.Unref()
+					continue
+				}
+				encFrame = scaledFrame
 			}
-			scaledFrame.SetPts(pts)
+			encFrame.SetPts(pts)
 			pts++
 
 			// Encode.
-			if err := encCtx.SendFrame(scaledFrame); err != nil {
+			if err := encCtx.SendFrame(encFrame); err != nil {
 				log.Printf("rtc: transcode: send frame to encoder: %v", err)
 				decodedFrame.Unref()
 				continue
@@ -297,8 +364,6 @@ func runLibavTranscode(ctx context.Context, cancel context.CancelFunc, remoteTra
 					log.Printf("rtc: transcode: forwarded %d frames", frameCount)
 				}
 
-				// The H264 encoder outputs Annex-B NAL units.
-				// Write the encoded data as a single sample.
 				if err := h264Track.WriteSample(media.Sample{
 					Data:     outPkt.Data(),
 					Duration: frameDuration,

@@ -182,11 +182,13 @@
                 });
         } else {
             navigator.mediaDevices.getDisplayMedia({
-                video: { width: { max: 1920 }, height: { max: 1080 }, frameRate: { ideal: 30 } },
+                video: { width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } },
                 audio: true
             })
                 .then(function (stream) {
                     mediaStream = stream;
+                    // Hint the encoder that this is screen content (sharp edges, text).
+                    stream.getVideoTracks().forEach(function (t) { t.contentHint = 'detail'; });
                     preview.srcObject = stream;
                     // Handle user stopping screen share via browser UI
                     stream.getVideoTracks()[0].addEventListener('ended', function () {
@@ -366,7 +368,7 @@
         // H264 codec preferences here — the server transcodes only for RTMP.
         broadcastStream.getTracks().forEach(function (track) {
             if (track.kind === 'video') {
-                pc.addTransceiver(track, {
+                var transceiver = pc.addTransceiver(track, {
                     streams: [broadcastStream],
                     sendEncodings: [
                         { rid: 'h', maxBitrate: 15000000 },
@@ -374,6 +376,11 @@
                         { rid: 'l', maxBitrate: 2500000, scaleResolutionDownBy: 2.25 }
                     ]
                 });
+                // Tell the browser to maintain resolution under congestion
+                // rather than downscaling, and to ramp up bitrate aggressively.
+                var params = transceiver.sender.getParameters();
+                params.degradationPreference = 'maintain-resolution';
+                transceiver.sender.setParameters(params);
             } else {
                 pc.addTrack(track, broadcastStream);
             }
