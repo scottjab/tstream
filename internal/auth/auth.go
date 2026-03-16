@@ -1,4 +1,4 @@
-package main
+package auth
 
 import (
 	"context"
@@ -16,8 +16,8 @@ type UserInfo struct {
 	ID            string `json:"id"`
 }
 
-// identifyRequest extracts Tailscale user identity from an HTTP request.
-func identifyRequest(r *http.Request, lc *local.Client) (*UserInfo, error) {
+// IdentifyRequest extracts Tailscale user identity from an HTTP request.
+func IdentifyRequest(r *http.Request, lc *local.Client) (*UserInfo, error) {
 	who, err := lc.WhoIs(r.Context(), r.RemoteAddr)
 	if err != nil {
 		return nil, fmt.Errorf("whois failed: %w", err)
@@ -30,8 +30,8 @@ func identifyRequest(r *http.Request, lc *local.Client) (*UserInfo, error) {
 	}, nil
 }
 
-// identifyConn extracts Tailscale user identity from a raw connection address.
-func identifyConn(ctx context.Context, addr string, lc *local.Client) (*UserInfo, error) {
+// IdentifyConn extracts Tailscale user identity from a raw connection address.
+func IdentifyConn(ctx context.Context, addr string, lc *local.Client) (*UserInfo, error) {
 	who, err := lc.WhoIs(ctx, addr)
 	if err != nil {
 		return nil, fmt.Errorf("whois failed: %w", err)

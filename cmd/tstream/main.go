@@ -11,6 +11,12 @@ import (
 	"syscall"
 
 	"tailscale.com/tsnet"
+
+	tstream "github.com/scottjab/tstream"
+	"github.com/scottjab/tstream/internal/chat"
+	"github.com/scottjab/tstream/internal/rtc"
+	"github.com/scottjab/tstream/internal/server"
+	"github.com/scottjab/tstream/internal/stream"
 )
 
 func main() {
@@ -49,16 +55,16 @@ func main() {
 		log.Fatalf("failed to get local client: %v", err)
 	}
 
-	chat := NewChatHub()
-	go chat.Run()
+	chatHub := chat.NewHub()
+	go chatHub.Run()
 
-	engine := NewWebRTCEngine()
+	engine := rtc.NewEngine()
 	defer engine.Stop()
 
-	stream := NewStreamManager()
-	defer stream.Stop()
+	streamMgr := stream.NewManager()
+	defer streamMgr.Stop()
 
-	srv := NewServer(ts, lc, chat, engine, stream, broadcasters)
+	srv := server.New(ts, lc, chatHub, engine, streamMgr, broadcasters, tstream.WebFS)
 
 	// Listen for RTMP on :1935 (TCP).
 	rtmpLn, err := ts.Listen("tcp", ":1935")
@@ -85,7 +91,7 @@ func main() {
 	log.Printf("tstream is running at https://%s/", *hostname)
 
 	httpSrv := &http.Server{
-		Handler: srv.Handler(),
+		Handler: srv.Handler(tstream.WebFS),
 	}
 
 	go func() {

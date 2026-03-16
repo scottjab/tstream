@@ -1,27 +1,29 @@
-package main
+package chat
 
 import (
 	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
+
+	"github.com/scottjab/tstream/internal/auth"
 )
 
-func TestNewChatHub(t *testing.T) {
-	hub := NewChatHub()
+func TestNewHub(t *testing.T) {
+	hub := NewHub()
 	if hub == nil {
-		t.Fatal("NewChatHub returned nil")
+		t.Fatal("NewHub returned nil")
 	}
 	if hub.clients == nil {
 		t.Fatal("clients map is nil")
 	}
-	if hub.broadcast == nil {
+	if hub.Broadcast == nil {
 		t.Fatal("broadcast channel is nil")
 	}
-	if hub.register == nil {
+	if hub.Register == nil {
 		t.Fatal("register channel is nil")
 	}
-	if hub.unregister == nil {
+	if hub.Unregister == nil {
 		t.Fatal("unregister channel is nil")
 	}
 	if hub.history == nil {
@@ -29,24 +31,24 @@ func TestNewChatHub(t *testing.T) {
 	}
 }
 
-func TestChatHubRegisterUnregister(t *testing.T) {
-	hub := NewChatHub()
+func TestHubRegisterUnregister(t *testing.T) {
+	hub := NewHub()
 	go hub.Run()
 
-	client := &ChatClient{
-		hub:  hub,
-		user: &UserInfo{LoginName: "test", DisplayName: "Test User"},
-		send: make(chan []byte, 256),
+	client := &Client{
+		Hub:  hub,
+		User: &auth.UserInfo{LoginName: "test", DisplayName: "Test User"},
+		Send: make(chan []byte, 256),
 	}
 
 	// Register
-	hub.register <- client
+	hub.Register <- client
 	time.Sleep(50 * time.Millisecond)
 
 	// Should receive the join system message
-	var joinMsg ChatMessage
+	var joinMsg Message
 	select {
-	case data := <-client.send:
+	case data := <-client.Send:
 		if err := json.Unmarshal(data, &joinMsg); err != nil {
 			t.Fatalf("unmarshal join message: %v", err)
 		}
@@ -65,15 +67,14 @@ func TestChatHubRegisterUnregister(t *testing.T) {
 	}
 
 	// Unregister
-	hub.unregister <- client
+	hub.Unregister <- client
 	time.Sleep(50 * time.Millisecond)
 
 	// Channel should be closed
-	_, ok := <-client.send
+	_, ok := <-client.Send
 	if ok {
-		// Drain any remaining leave message, then check closure
 		select {
-		case _, stillOpen := <-client.send:
+		case _, stillOpen := <-client.Send:
 			if stillOpen {
 				t.Error("send channel should be closed after unregister")
 			}
@@ -82,61 +83,57 @@ func TestChatHubRegisterUnregister(t *testing.T) {
 	}
 }
 
-func TestChatHubBroadcast(t *testing.T) {
-	hub := NewChatHub()
+func TestHubBroadcast(t *testing.T) {
+	hub := NewHub()
 	go hub.Run()
 
-	client1 := &ChatClient{
-		hub:  hub,
-		user: &UserInfo{LoginName: "user1", DisplayName: "User One"},
-		send: make(chan []byte, 256),
+	client1 := &Client{
+		Hub:  hub,
+		User: &auth.UserInfo{LoginName: "user1", DisplayName: "User One"},
+		Send: make(chan []byte, 256),
 	}
-	client2 := &ChatClient{
-		hub:  hub,
-		user: &UserInfo{LoginName: "user2", DisplayName: "User Two"},
-		send: make(chan []byte, 256),
+	client2 := &Client{
+		Hub:  hub,
+		User: &auth.UserInfo{LoginName: "user2", DisplayName: "User Two"},
+		Send: make(chan []byte, 256),
 	}
 
-	hub.register <- client1
+	hub.Register <- client1
 	time.Sleep(50 * time.Millisecond)
-	hub.register <- client2
+	hub.Register <- client2
 	time.Sleep(50 * time.Millisecond)
 
-	// Drain registration messages
-	drainChannel(client1.send)
-	drainChannel(client2.send)
+	drainChannel(client1.Send)
+	drainChannel(client2.Send)
 
-	// Broadcast a message
-	msg := ChatMessage{
+	msg := Message{
 		Type:      "message",
 		User:      "User One",
 		Content:   "hello world",
 		Timestamp: time.Now().UTC().Format(time.RFC3339),
 	}
-	hub.broadcast <- msg
+	hub.Broadcast <- msg
 	time.Sleep(50 * time.Millisecond)
 
-	// Both clients should receive the message
-	assertReceived(t, client1.send, "hello world")
-	assertReceived(t, client2.send, "hello world")
+	assertReceived(t, client1.Send, "hello world")
+	assertReceived(t, client2.Send, "hello world")
 }
 
-func TestChatHubHistory(t *testing.T) {
-	hub := NewChatHub()
+func TestHubHistory(t *testing.T) {
+	hub := NewHub()
 	go hub.Run()
 
-	client1 := &ChatClient{
-		hub:  hub,
-		user: &UserInfo{LoginName: "user1", DisplayName: "User One"},
-		send: make(chan []byte, 256),
+	client1 := &Client{
+		Hub:  hub,
+		User: &auth.UserInfo{LoginName: "user1", DisplayName: "User One"},
+		Send: make(chan []byte, 256),
 	}
-	hub.register <- client1
+	hub.Register <- client1
 	time.Sleep(50 * time.Millisecond)
-	drainChannel(client1.send)
+	drainChannel(client1.Send)
 
-	// Send messages through the hub
 	for i := 0; i < 5; i++ {
-		hub.broadcast <- ChatMessage{
+		hub.Broadcast <- Message{
 			Type:      "message",
 			User:      "User One",
 			Content:   fmt.Sprintf("msg %d", i),
@@ -144,21 +141,17 @@ func TestChatHubHistory(t *testing.T) {
 		}
 	}
 	time.Sleep(100 * time.Millisecond)
-	drainChannel(client1.send)
+	drainChannel(client1.Send)
 
-	// New client joins - should receive history
-	client2 := &ChatClient{
-		hub:  hub,
-		user: &UserInfo{LoginName: "user2", DisplayName: "User Two"},
-		send: make(chan []byte, 256),
+	client2 := &Client{
+		Hub:  hub,
+		User: &auth.UserInfo{LoginName: "user2", DisplayName: "User Two"},
+		Send: make(chan []byte, 256),
 	}
-	hub.register <- client2
+	hub.Register <- client2
 	time.Sleep(100 * time.Millisecond)
 
-	// Count history messages received.
-	// We expect 5 broadcast messages plus the join message for client1
-	// (which was also broadcast and added to history) = 6 history messages.
-	msgs := collectMessages(client2.send)
+	msgs := collectMessages(client2.Send)
 	historyCount := 0
 	for _, m := range msgs {
 		if m.Type == "history" {
@@ -171,42 +164,37 @@ func TestChatHubHistory(t *testing.T) {
 	}
 }
 
-func TestChatHubMaxHistory(t *testing.T) {
-	hub := NewChatHub()
+func TestHubMaxHistory(t *testing.T) {
+	hub := NewHub()
 	go hub.Run()
 
-	client := &ChatClient{
-		hub:  hub,
-		user: &UserInfo{LoginName: "user1", DisplayName: "User"},
-		send: make(chan []byte, 256),
+	client := &Client{
+		Hub:  hub,
+		User: &auth.UserInfo{LoginName: "user1", DisplayName: "User"},
+		Send: make(chan []byte, 256),
 	}
-	hub.register <- client
+	hub.Register <- client
 	time.Sleep(50 * time.Millisecond)
-	drainChannel(client.send)
+	drainChannel(client.Send)
 
-	// Send more than maxHistory messages
-	for i := 0; i < maxHistory+20; i++ {
-		hub.broadcast <- ChatMessage{
+	for i := 0; i < MaxHistory+20; i++ {
+		hub.Broadcast <- Message{
 			Type:      "message",
 			Content:   fmt.Sprintf("msg %d", i),
 			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		}
 	}
 	time.Sleep(200 * time.Millisecond)
-	drainChannel(client.send)
+	drainChannel(client.Send)
 
-	// Check history size
-	hub.mu.RLock()
-	histLen := len(hub.history)
-	hub.mu.RUnlock()
-
-	if histLen != maxHistory {
-		t.Errorf("history length = %d, want %d", histLen, maxHistory)
+	histLen := hub.HistoryLen()
+	if histLen != MaxHistory {
+		t.Errorf("history length = %d, want %d", histLen, MaxHistory)
 	}
 }
 
-func TestChatMessageJSON(t *testing.T) {
-	msg := ChatMessage{
+func TestMessageJSON(t *testing.T) {
+	msg := Message{
 		Type:      "message",
 		User:      "alice",
 		AvatarURL: "https://example.com/alice.png",
@@ -219,7 +207,7 @@ func TestChatMessageJSON(t *testing.T) {
 		t.Fatalf("Marshal error: %v", err)
 	}
 
-	var got ChatMessage
+	var got Message
 	if err := json.Unmarshal(data, &got); err != nil {
 		t.Fatalf("Unmarshal error: %v", err)
 	}
@@ -229,8 +217,8 @@ func TestChatMessageJSON(t *testing.T) {
 	}
 }
 
-func TestChatMessageOmitEmpty(t *testing.T) {
-	msg := ChatMessage{
+func TestMessageOmitEmpty(t *testing.T) {
+	msg := Message{
 		Type:    "system",
 		Content: "someone joined",
 	}
@@ -240,12 +228,11 @@ func TestChatMessageOmitEmpty(t *testing.T) {
 		t.Fatalf("Marshal error: %v", err)
 	}
 
-	var raw map[string]interface{}
+	var raw map[string]any
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatalf("Unmarshal error: %v", err)
 	}
 
-	// These fields have omitempty, so they should not appear
 	if _, ok := raw["user"]; ok {
 		t.Error("expected 'user' field to be omitted when empty")
 	}
@@ -273,7 +260,7 @@ func assertReceived(t *testing.T, ch chan []byte, expectedContent string) {
 	t.Helper()
 	select {
 	case data := <-ch:
-		var msg ChatMessage
+		var msg Message
 		if err := json.Unmarshal(data, &msg); err != nil {
 			t.Fatalf("unmarshal: %v", err)
 		}
@@ -285,12 +272,12 @@ func assertReceived(t *testing.T, ch chan []byte, expectedContent string) {
 	}
 }
 
-func collectMessages(ch chan []byte) []ChatMessage {
-	var msgs []ChatMessage
+func collectMessages(ch chan []byte) []Message {
+	var msgs []Message
 	for {
 		select {
 		case data := <-ch:
-			var msg ChatMessage
+			var msg Message
 			json.Unmarshal(data, &msg)
 			msgs = append(msgs, msg)
 		default:

@@ -27,6 +27,7 @@
           version = "0.1.0";
           src = ./.;
           vendorHash = "sha256-4zXnN5NbPUfBCbmr90BzEpe4GFCN26KXydjIzPYIG78=";
+          subPackages = [ "cmd/tstream" ];
 
           nativeBuildInputs = [ pkgs.makeWrapper ];
 

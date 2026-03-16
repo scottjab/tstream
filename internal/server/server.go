@@ -1,4 +1,4 @@
-package main
+package server
 
 import (
 	"context"
@@ -18,17 +18,19 @@ import (
 	"github.com/coder/websocket"
 	"tailscale.com/client/local"
 	"tailscale.com/tsnet"
-)
 
-//go:embed web
-var webFS embed.FS
+	"github.com/scottjab/tstream/internal/auth"
+	"github.com/scottjab/tstream/internal/chat"
+	"github.com/scottjab/tstream/internal/rtc"
+	"github.com/scottjab/tstream/internal/stream"
+)
 
 // PageData is the data passed to HTML templates.
 type PageData struct {
-	User         *UserInfo
+	User         *auth.UserInfo
 	Hostname     string
 	IsLive       bool
-	Streamer     *UserInfo
+	Streamer     *auth.UserInfo
 	CanBroadcast bool
 	Viewers      int32
 	StreamKey    string
@@ -38,22 +40,21 @@ type PageData struct {
 type Server struct {
 	ts           *tsnet.Server
 	lc           *local.Client
-	chat         *ChatHub
-	engine       *WebRTCEngine
-	stream       *StreamManager
+	chat         *chat.Hub
+	engine       *rtc.Engine
+	stream       *stream.Manager
 	broadcasters []string
 	tmpl         *template.Template
 	streamKey    string
 }
 
-// NewServer creates a new Server and parses embedded templates.
-func NewServer(ts *tsnet.Server, lc *local.Client, chat *ChatHub, engine *WebRTCEngine, stream *StreamManager, broadcasters []string) *Server {
+// New creates a new Server and parses embedded templates.
+func New(ts *tsnet.Server, lc *local.Client, chatHub *chat.Hub, engine *rtc.Engine, streamMgr *stream.Manager, broadcasters []string, webFS embed.FS) *Server {
 	tmpl, err := template.ParseFS(webFS, "web/templates/*.html")
 	if err != nil {
 		log.Fatalf("server: failed to parse templates: %v", err)
 	}
 
-	// Generate a random stream key for OBS RTMP.
 	keyBytes := make([]byte, 16)
 	if _, err := rand.Read(keyBytes); err != nil {
 		log.Fatalf("server: generate stream key: %v", err)
@@ -63,9 +64,9 @@ func NewServer(ts *tsnet.Server, lc *local.Client, chat *ChatHub, engine *WebRTC
 	return &Server{
 		ts:           ts,
 		lc:           lc,
-		chat:         chat,
+		chat:         chatHub,
 		engine:       engine,
-		stream:       stream,
+		stream:       streamMgr,
 		broadcasters: broadcasters,
 		tmpl:         tmpl,
 		streamKey:    streamKey,
@@ -73,7 +74,7 @@ func NewServer(ts *tsnet.Server, lc *local.Client, chat *ChatHub, engine *WebRTC
 }
 
 // Handler returns the HTTP handler with all routes registered.
-func (s *Server) Handler() http.Handler {
+func (s *Server) Handler(webFS embed.FS) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /", s.handleIndex)
@@ -84,13 +85,11 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("POST /api/title", s.handleSetTitle)
 
-	// WHIP/WHEP signaling endpoints.
 	mux.HandleFunc("POST /whip", s.handleWHIP)
 	mux.HandleFunc("DELETE /whip/resource/{id}", s.handleWHIPDelete)
 	mux.HandleFunc("POST /whep", s.handleWHEP)
 	mux.HandleFunc("DELETE /whep/resource/{id}", s.handleWHEPDelete)
 
-	// Static file server from embedded FS.
 	staticFS, err := fs.Sub(webFS, "web/static")
 	if err != nil {
 		log.Fatalf("server: failed to create static sub FS: %v", err)
@@ -114,7 +113,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := identifyRequest(r, s.lc)
+	user, err := auth.IdentifyRequest(r, s.lc)
 	if err != nil {
 		log.Printf("server: identify error: %v", err)
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
@@ -136,7 +135,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
-	user, err := identifyRequest(r, s.lc)
+	user, err := auth.IdentifyRequest(r, s.lc)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -157,7 +156,7 @@ func (s *Server) handleWatch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBroadcast(w http.ResponseWriter, r *http.Request) {
-	user, err := identifyRequest(r, s.lc)
+	user, err := auth.IdentifyRequest(r, s.lc)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -185,11 +184,11 @@ func (s *Server) handleBroadcast(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	status := struct {
-		Live     bool      `json:"live"`
-		Streamer *UserInfo `json:"streamer"`
-		Viewers  int32     `json:"viewers"`
-		Hostname string    `json:"hostname"`
-		Title    string    `json:"title"`
+		Live     bool           `json:"live"`
+		Streamer *auth.UserInfo `json:"streamer"`
+		Viewers  int32          `json:"viewers"`
+		Hostname string         `json:"hostname"`
+		Title    string         `json:"title"`
 	}{
 		Live:     s.engine.IsLive(),
 		Streamer: s.engine.Streamer(),
@@ -203,7 +202,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetTitle(w http.ResponseWriter, r *http.Request) {
-	user, err := identifyRequest(r, s.lc)
+	user, err := auth.IdentifyRequest(r, s.lc)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -227,7 +226,7 @@ func (s *Server) handleSetTitle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWHIP(w http.ResponseWriter, r *http.Request) {
-	user, err := identifyRequest(r, s.lc)
+	user, err := auth.IdentifyRequest(r, s.lc)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -265,12 +264,12 @@ func (s *Server) handleWHIP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleWHIPDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	s.engine.DeleteSession(id)
-	s.engine.stopPublisher()
+	s.engine.StopPublisher()
 	w.WriteHeader(http.StatusOK)
 }
 
 func (s *Server) handleWHEP(w http.ResponseWriter, r *http.Request) {
-	_, err := identifyRequest(r, s.lc)
+	_, err := auth.IdentifyRequest(r, s.lc)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -307,7 +306,7 @@ func (s *Server) handleWHEPDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
-	user, err := identifyRequest(r, s.lc)
+	user, err := auth.IdentifyRequest(r, s.lc)
 	if err != nil {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -319,18 +318,18 @@ func (s *Server) handleChatWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client := &ChatClient{
-		hub:  s.chat,
-		conn: conn,
-		user: user,
-		send: make(chan []byte, 256),
+	client := &chat.Client{
+		Hub:  s.chat,
+		Conn: conn,
+		User: user,
+		Send: make(chan []byte, 256),
 	}
 
-	s.chat.register <- client
+	s.chat.Register <- client
 
 	ctx := r.Context()
-	go client.writePump(ctx)
-	client.readPump(ctx)
+	go client.WritePump(ctx)
+	client.ReadPump(ctx)
 }
 
 // AcceptRTMP accepts incoming RTMP TCP connections from the listener.
@@ -345,7 +344,7 @@ func (s *Server) AcceptRTMP(ctx context.Context, ln net.Listener) {
 			continue
 		}
 
-		user, err := identifyConn(ctx, conn.RemoteAddr().String(), s.lc)
+		user, err := auth.IdentifyConn(ctx, conn.RemoteAddr().String(), s.lc)
 		if err != nil {
 			log.Printf("server: rtmp identify error: %v", err)
 			conn.Close()
@@ -367,8 +366,7 @@ func (s *Server) AcceptRTMP(ctx context.Context, ln net.Listener) {
 	}
 }
 
-// canBroadcast checks if a user is allowed to broadcast.
-func (s *Server) canBroadcast(user *UserInfo) bool {
+func (s *Server) canBroadcast(user *auth.UserInfo) bool {
 	if len(s.broadcasters) == 0 {
 		return true
 	}
