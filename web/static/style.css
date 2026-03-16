@@ -710,6 +710,87 @@ footer a {
     background: var(--accent-hover);
 }
 
+/* ========== Emoji Picker ========== */
+.emoji-btn {
+    background: none;
+    border: none;
+    font-size: 1.2rem;
+    cursor: pointer;
+    padding: 0.3rem;
+    line-height: 1;
+    border-radius: var(--radius-md);
+    transition: background var(--transition-fast);
+    flex-shrink: 0;
+}
+
+.emoji-btn:hover {
+    background: var(--bg-hover);
+}
+
+.emoji-picker {
+    background: var(--bg-panel);
+    border-top: 1px solid var(--border-color);
+    display: flex;
+    flex-direction: column;
+    max-height: 200px;
+    flex-shrink: 0;
+}
+
+.emoji-picker.hidden {
+    display: none;
+}
+
+.emoji-tabs {
+    display: flex;
+    border-bottom: 1px solid var(--border-color);
+    overflow-x: auto;
+    flex-shrink: 0;
+}
+
+.emoji-tab {
+    background: none;
+    border: none;
+    font-size: 1.1rem;
+    padding: 0.4rem 0.5rem;
+    cursor: pointer;
+    opacity: 0.5;
+    transition: opacity var(--transition-fast), background var(--transition-fast);
+    flex-shrink: 0;
+}
+
+.emoji-tab:hover {
+    opacity: 0.8;
+    background: var(--bg-hover);
+}
+
+.emoji-tab.active {
+    opacity: 1;
+    border-bottom: 2px solid var(--accent-primary);
+}
+
+.emoji-grid {
+    display: grid;
+    grid-template-columns: repeat(8, 1fr);
+    gap: 0.15rem;
+    padding: 0.4rem;
+    overflow-y: auto;
+    flex: 1;
+}
+
+.emoji-item {
+    font-size: 1.3rem;
+    cursor: pointer;
+    text-align: center;
+    padding: 0.2rem;
+    border-radius: var(--radius-sm);
+    transition: background var(--transition-fast);
+    line-height: 1.4;
+}
+
+.emoji-item:hover {
+    background: var(--bg-hover);
+}
+
 /* ========== Broadcast Page ========== */
 .broadcast-layout {
     display: flex;

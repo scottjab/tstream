@@ -378,6 +378,116 @@
         }
     });
 
+    // ==================== Emoji Picker ====================
+    var emojiToggle = document.getElementById('emoji-toggle');
+    var emojiPicker = document.getElementById('emoji-picker');
+
+    // Emoji categories with Unicode codepoint ranges.
+    var emojiCategories = [
+        { icon: '😀', name: 'Smileys', ranges: [[0x1F600, 0x1F64F]] },
+        { icon: '👋', name: 'People', ranges: [[0x1F440, 0x1F4A0], [0x1F90C, 0x1F9FF]] },
+        { icon: '🐶', name: 'Animals', ranges: [[0x1F400, 0x1F43F]] },
+        { icon: '🍎', name: 'Food', ranges: [[0x1F345, 0x1F37F]] },
+        { icon: '🚀', name: 'Travel', ranges: [[0x1F680, 0x1F6C5]] },
+        { icon: '⚽', name: 'Activities', ranges: [[0x1F3A0, 0x1F3FF]] },
+        { icon: '❤️', name: 'Symbols', ranges: [[0x2600, 0x27BF], [0x1F300, 0x1F320]] },
+        { icon: '🏁', name: 'Flags', codes: (
+            'AC AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ ' +
+            'BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ ' +
+            'CA CC CD CF CG CH CI CK CL CM CN CO CP CR CU CV CW CX CY CZ ' +
+            'DE DG DJ DK DM DO DZ EA EC EE EG EH ER ES ET EU ' +
+            'FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY ' +
+            'HK HM HN HR HT HU IC ID IE IL IM IN IO IQ IR IS IT JE JM JO JP ' +
+            'KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY ' +
+            'MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ ' +
+            'NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY ' +
+            'QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ ' +
+            'TA TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ ' +
+            'UA UG UM UN US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW'
+        ).split(' ')}
+    ];
+
+    function isRenderable(cp) {
+        // Quick test: create a string and check it doesn't render as a tofu box.
+        // We rely on the browser to handle unsupported codepoints gracefully.
+        var s = String.fromCodePoint(cp);
+        return s.length > 0 && s !== '\uFFFD';
+    }
+
+    (function buildPicker() {
+        var tabBar = document.createElement('div');
+        tabBar.className = 'emoji-tabs';
+        var grid = document.createElement('div');
+        grid.className = 'emoji-grid';
+        emojiPicker.appendChild(tabBar);
+        emojiPicker.appendChild(grid);
+
+        function addEmoji(em) {
+            var span = document.createElement('span');
+            span.className = 'emoji-item';
+            span.textContent = em;
+            span.addEventListener('click', (function (e) {
+                return function () {
+                    chatInput.value += e;
+                    chatInput.focus();
+                };
+            })(em));
+            grid.appendChild(span);
+        }
+
+        function showCategory(idx) {
+            grid.innerHTML = '';
+            var cat = emojiCategories[idx];
+            if (cat.codes) {
+                cat.codes.forEach(function (code) {
+                    var flag = String.fromCodePoint(
+                        0x1F1E6 + code.charCodeAt(0) - 65,
+                        0x1F1E6 + code.charCodeAt(1) - 65
+                    );
+                    addEmoji(flag);
+                });
+            } else {
+                cat.ranges.forEach(function (range) {
+                    for (var cp = range[0]; cp <= range[1]; cp++) {
+                        if (!isRenderable(cp)) continue;
+                        addEmoji(String.fromCodePoint(cp));
+                    }
+                });
+            }
+            // Update active tab.
+            var tabs = tabBar.querySelectorAll('.emoji-tab');
+            for (var i = 0; i < tabs.length; i++) {
+                tabs[i].className = 'emoji-tab' + (i === idx ? ' active' : '');
+            }
+        }
+
+        emojiCategories.forEach(function (cat, idx) {
+            var tab = document.createElement('button');
+            tab.type = 'button';
+            tab.className = 'emoji-tab' + (idx === 0 ? ' active' : '');
+            tab.textContent = cat.icon;
+            tab.title = cat.name;
+            tab.addEventListener('click', function (e) {
+                e.stopPropagation();
+                showCategory(idx);
+            });
+            tabBar.appendChild(tab);
+        });
+
+        showCategory(0);
+    })();
+
+    emojiToggle.addEventListener('click', function (e) {
+        e.stopPropagation();
+        emojiPicker.classList.toggle('hidden');
+    });
+
+    document.addEventListener('click', function (e) {
+        if (!emojiPicker.contains(e.target) && e.target !== emojiToggle) {
+            emojiPicker.classList.add('hidden');
+        }
+    });
+
     // ==================== Initialize ====================
     pollStatus();
     connectChat();
